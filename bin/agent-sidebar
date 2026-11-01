@@ -118,8 +118,11 @@ STATE_COLOR = {
     "done": "green",
     "running": "blue",
     "delegated": "cyan",
+    "limited": "red",
 }
-STATE_ORDER = ("blocked", "interrupted", "done", "running", "delegated")
+STATE_ORDER = (
+    "blocked", "interrupted", "done", "running", "delegated", "limited",
+)
 # A pane moving from working to one of these has stopped and is waiting on
 # you, which is the moment worth interrupting you for.
 BUSY = frozenset({"running", "delegated"})

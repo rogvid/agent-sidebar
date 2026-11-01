@@ -209,6 +209,46 @@ CLAUDE_DELEGATED_RESUMED = """● Reviewer resumed from where the limit cut it o
   ⎇ main | (+441,-17)                     Model: Opus 5 | Ctx: 75.5k
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"""
 
+# claude 2.1.314 out of usage. The turn closes like any other, so the
+# notice above its summary is all that tells it from a finished one.
+CLAUDE_LIMITED = """❯ Tell idle panes from ones a usage limit stopped.
+  ⎿  You've hit your 5-hour limit · resets 7:50pm (Europe/London)
+     /upgrade or /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 7:50pm · esc to cancel
+
+✻ Crunched for 1s · done 6:43 PM
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⎇ main | (+0,-0)                        Model: Opus 5 | Ctx: 48.8k
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"""
+
+# Without the line that resumes it on its own, the notice is the last word.
+CLAUDE_LIMITED_STOPPED = CLAUDE_LIMITED.replace(
+    "● Usage limit reached · continuing automatically at 7:50pm · esc to "
+    "cancel\n\n", "")
+
+# Once the limit resets claude says so and carries on, and the turn it
+# finishes is its own.
+CLAUDE_LIMIT_RESUMED = CLAUDE_LIMITED.replace(
+    "────────────────", """
+● Usage limit reset · Continuing automatically
+
+● Both kinds of stopped pane now read apart.
+
+✻ Cooked for 2m 7s · done 7:58 PM
+────────────────""", 1)
+
+# A finished turn whose answer quotes the notice is still finished.
+CLAUDE_QUOTING_LIMIT = CLAUDE_LIMITED.replace(
+    "✻ Crunched for 1s · done 6:43 PM", """● claude draws it as:
+
+    ⎿  You've hit your 5-hour limit · resets 7:50pm (Europe/London)
+    ● Usage limit reached · continuing automatically at 7:50pm
+
+✻ Cooked for 9s · done 6:50 PM""")
+
 CLAUDE_WAITING_EDIT = """ Edit file
  file.txt
  1 -hello
@@ -259,6 +299,17 @@ OPENCODE_RUNNING = """  ┃  Build · GLM-4.5-Flash Z.AI
 OPENCODE_IDLE = """  ┃  Build · GLM-4.5-Flash Z.AI
   ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
    ~/work/flowform 12.4K (9%) ctrl+p commands • OpenCode 1.18.23"""
+
+# opencode 1.18.30 waiting out a request that failed: the progress bar
+# keeps going, with the error and the retry in place of the counts.
+OPENCODE_LIMITED = """  ┃  Build auto · Big Pickle OpenCode Zen
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+   ⬝⬝⬝⬝■■■■ Free usage exceeded, subscribe to Go [retrying in 4h 48m attempt #1]          esc interrupt    • OpenCode 1.18.30"""
+
+# The same row for a provider that is only busy is a turn still going.
+OPENCODE_RETRYING = OPENCODE_LIMITED.replace(
+    "Free usage exceeded, subscribe to Go [retrying in 4h 48m attempt #1]",
+    "Provider is overloaded [retrying in 3s attempt #2]")
 
 OPENCODE_WAITING = """  ┃  △ Permission required
   ┃    → Edit note.txt
@@ -562,12 +613,18 @@ STATE_CASES = (
     ("claude delegated", CLAUDE_DELEGATED, "delegated"),
     ("claude delegated (two delegates)", CLAUDE_DELEGATED_PAIR, "delegated"),
     ("delegates reported back", CLAUDE_DELEGATED_RESUMED, "done"),
+    ("claude limited (resumes on its own)", CLAUDE_LIMITED, "limited"),
+    ("claude limited (stopped)", CLAUDE_LIMITED_STOPPED, "limited"),
+    ("limit reset, turn finished", CLAUDE_LIMIT_RESUMED, "done"),
+    ("done pane quoting the limit notice", CLAUDE_QUOTING_LIMIT, "done"),
     ("claude blocked (edit dialog)", CLAUDE_WAITING_EDIT, "blocked"),
     ("claude blocked (trust dialog)", CLAUDE_WAITING_TRUST, "blocked"),
     ("claude blocked (question w/ preview)", CLAUDE_ASKING_PREVIEW, "blocked"),
     ("opencode done", OPENCODE_IDLE, "done"),
     ("opencode running", OPENCODE_RUNNING, "running"),
     ("opencode blocked", OPENCODE_WAITING, "blocked"),
+    ("opencode limited", OPENCODE_LIMITED, "limited"),
+    ("opencode retrying a busy provider", OPENCODE_RETRYING, "running"),
     ("pi done", PI_IDLE, "done"),
     ("pi blocked (trust dialog)", PI_TRUST, "blocked"),
     ("pi blocked (selector)", PI_SELECTOR, "blocked"),
@@ -840,6 +897,9 @@ DURATION_CASES = (
     ("delegated, one delegate", "delegated", CLAUDE_DELEGATED, "5m"),
     ("delegated, the oldest of two", "delegated", CLAUDE_DELEGATED_PAIR,
      "12m"),
+    # The limit stopped the turn whose stamp is on screen.
+    ("limited, since the stamp", "limited", CLAUDE_LIMITED, "4h51m"),
+    ("opencode records no stamp", "limited", OPENCODE_LIMITED, "-"),
     # Nothing on screen records when a dialog appeared.
     ("blocked is unknowable", "blocked", CLAUDE_WAITING_EDIT, "-"),
     # A pane quoting this repo's own captures must not read the quoted
@@ -906,6 +966,16 @@ MESSAGE_CASES = (
     ("nor a draft in it", "done", CODEX_IDLE_DRAFT, "1"),
     ("codex's (y/n) is its last words", "done", CODEX_QUOTED_YESNO,
      "Overwrite existing config? (y/n)"),
+    # When it carries on matters more than which limit it hit.
+    ("limited shows when it carries on", "limited", CLAUDE_LIMITED,
+     "Usage limit reached · continuing automatically at 7:50pm · esc to "
+     "cancel"),
+    ("limited shows when it resets", "limited", CLAUDE_LIMITED_STOPPED,
+     "You've hit your 5-hour limit · resets 7:50pm (Europe/London)"),
+    # opencode's transcript ends at its last turn; the limit is in its
+    # footer.
+    ("opencode limited shows the retry", "limited", OPENCODE_LIMITED,
+     "Free usage exceeded, subscribe to Go [retrying in 4h 48m attempt #1]"),
 )
 
 
@@ -1067,6 +1137,9 @@ TMUX_CASES = (
     ("one count per state, queue order",
      ("running", "blocked", "running"),
      "#[fg=yellow]● 1 #[fg=blue]● 2#[default] "),
+    ("limited goes last",
+     ("limited", "delegated", "done"),
+     "#[fg=green]● 1 #[fg=cyan]● 1 #[fg=red]● 1#[default] "),
 )
 
 # A hidden agent is not counted; a broken config file always shows, since

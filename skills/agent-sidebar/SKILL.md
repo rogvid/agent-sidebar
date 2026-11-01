@@ -77,7 +77,7 @@ Fields:
 - `project_dir` - the repo's folder, which tells apart two projects of one name; the `cwd` outside a repository.
 - `branch` - checked-out branch, `@<sha>` when detached, `no git` outside a repository.
 - `cwd` - the pane's working directory.
-- `state` - `blocked > interrupted > done > running > delegated`. `blocked`/`interrupted`/`done` need you; `running`/`delegated` do not.
+- `state` - `blocked > interrupted > done > running > delegated > limited`. `blocked`/`interrupted`/`done` need you; `running`/`delegated` do not; `limited` is stopped by a usage limit until it resets (`message` says when).
 - `agent` and `harness` - both the harness name: `claude`, `codex`, `opencode` or `pi`.
 - `role` - only the harness's `--agent NAME` (lowercased), `""` when started without one. `opencode` without `--agent` reports `build`.
 - `changes` - `+A -D` lines from the pane's statusline `(+A,-D)`, else from `git diff` (staged + unstaged); `+N untracked` when only untracked files; `∅` when clean; `-` when unknown (not a git repo).
