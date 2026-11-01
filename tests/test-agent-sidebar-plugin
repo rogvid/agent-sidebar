@@ -72,6 +72,10 @@ plain="$(server plain 'set -g status-right "theirs"')"
 check "M-2 toggles the sidebar" contains "$(key "${plain}" M-2)" "${repo}/bin/agent-sidebar-tmux' toggle"
 check "a hook follows the viewed window" \
     contains "$(t "${plain}" show-hooks -g session-window-changed)" "${repo}/bin/agent-sidebar-tmux' follow"
+check "a fast hook gets a switch's window first" \
+    contains "$(t "${plain}" show-hooks -g client-session-changed)" "quick-follow"
+check "and so does a window change" \
+    contains "$(t "${plain}" show-hooks -g session-window-changed)" "quick-follow"
 check "the agent counts go in front of status-right" \
     same "$(t "${plain}" show-options -gv status-right)" "#('${repo}/bin/agent-scan' --tmux)theirs"
 check "bin goes on the server's PATH" \

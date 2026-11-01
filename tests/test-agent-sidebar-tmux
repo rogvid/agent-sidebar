@@ -137,6 +137,10 @@ sidebar_count() { sidebars | wc -l | tr -d ' '; }
 sidebar() { sidebars | head -1; }
 viewed() { t list-clients -F '#{client_pid} #{window_id}' | sort -n | head -1 | cut -d' ' -f2; }
 sidebar_window() { t display-message -p -t "$(sidebar)" '#{window_id}'; }
+cached_pane() { t show-options -gqv @agent-sidebar-pane; }
+cached_window() { t show-options -gqv @agent-sidebar-window; }
+cached_width() { t show-options -gqv @agent-sidebar-width; }
+sidebar_width() { t display-message -p -t "$(sidebar)" '#{pane_width}'; }
 
 # One sidebar, in the window the client is looking at, full height down the
 # left edge at its width.
@@ -230,9 +234,12 @@ press M-2
 check "M-2 opens it down the left of this window" in_place
 check "M-2 focuses it" equals active_pane "$(sidebar)"
 first="$(sidebar)"
+check "and caches where it is for the fast path" equals cached_pane "${first}"
+check "in the window being viewed" equals cached_window "$(viewed)"
 
 t select-window -t main:two
 check "it follows to another window" in_place
+check "and the fast path's window follows it" equals cached_window "$(viewed)"
 check "it is the same pane, still running" equals sidebar "${first}"
 check "the window it left is whole again" equals \
     "t display-message -p -t main:one #{pane_width}" 160
@@ -243,6 +250,15 @@ check "it follows to another session" in_place
 
 t new-window -t other:
 check "it follows to a new window" in_place
+
+# The sidebar's own jumps move the pane and switch in one tmux command.
+jump_window="$(t new-window -d -t main: -n jump -P -F '#{window_id}')"
+jump_pane="$(t display-message -p -t "${jump_window}" '#{pane_id}')"
+TMUX="$(t display-message -p '#{socket_path},#{pid},0')" \
+    agent-sidebar-tmux jump "${jump_pane}"
+check "jump takes the sidebar to the target" in_place
+check "and the client lands in its window" equals viewed "${jump_window}"
+check "at the width follow cached" equals sidebar_width "${width}"
 
 tmux -L "${host}" resize-window -t host -x 200
 check "it keeps its width when the terminal grows" in_place
@@ -311,6 +327,8 @@ t select-pane -t "$(sidebar)"
 press M-2
 check "M-2 in its window closes it" equals sidebar_count 0
 check "and forgets it was open" equals open_flag ""
+check "and forgets the fast path's pane" equals cached_pane ""
+check "and window" equals cached_window ""
 t select-window -t main:two
 sleep 0.5
 check "a closed sidebar stays closed" equals sidebar_count 0
@@ -318,10 +336,10 @@ check "a closed sidebar stays closed" equals sidebar_count 0
 # The width is a setting, and nothing but the config file sets it here.
 config="${XDG_CONFIG_HOME}/agent-sidebar/config.toml"
 mkdir -p "$(dirname "${config}")"
-sidebar_width() { t display-message -p -t "$(sidebar)" '#{pane_width}'; }
 printf 'width = 40\n' >"${config}"
 press M-2
 check "the config file sets its width" equals sidebar_width 40
+check "and the fast path gets that width" equals cached_width 40
 press M-2
 check "and M-2 still closes it" equals sidebar_count 0
 printf 'width = \n' >"${config}"

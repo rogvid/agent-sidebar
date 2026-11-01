@@ -57,6 +57,15 @@ for hook in session-window-changed client-session-changed client-attached \
         "run-shell -b \"'${bin}/agent-sidebar-tmux' follow\""
 done
 
+# The two events that come with a switch get a fast path in front of
+# follow: it moves the pane from what follow cached, before follow has read
+# the config file. It runs without -b so it starts before tmux goes back to
+# reading keys, and follow still runs after it.
+for hook in session-window-changed client-session-changed; do
+    tmux set-hook -g "${hook}[9]" \
+        "run-shell \"'${bin}/agent-sidebar-tmux' quick-follow '#{window_id}' '#{window_zoomed_flag}' '#{@agent-sidebar-open}' '#{@agent-sidebar-pane}' '#{@agent-sidebar-window}' '#{@agent-sidebar-width}' '#{client_pid}' '#{pid}'\""
+done
+
 counts="#('${bin}/agent-scan' --tmux)"
 status="$(tmux show-options -gv status-right)"
 if [[ "$(option @agent-sidebar-status on)" == off ]]; then

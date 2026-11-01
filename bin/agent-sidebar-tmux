@@ -14,6 +14,11 @@
 #   close                    close it until the next toggle
 #   follow                   move it into the window you are looking at
 #                            (hooks)
+#   quick-follow WINDOW ZOOMED OPEN PANE HOME WIDTH CLIENT SERVER
+#                            follow from the options follow cached, for the
+#                            hooks that fire on a switch (see below)
+#   jump TARGET              switch to TARGET, moving the sidebar into its
+#                            window first when it is open
 #   prune-resurrect FILE     drop it from a tmux-resurrect save file
 #
 # The sidebar's actions, each on an agent's pane:
@@ -123,6 +128,21 @@ sidebar_pane() {
         awk '$2 == "1" { print $1; exit }'
 }
 
+# Where follow last put the sidebar, and how wide it wants it, as global
+# options. The hooks that fire on a switch hand them to quick-follow, before
+# follow gets as far as its config read; jump reads the width from here.
+cache_sidebar() {
+    local pane="$1" window="$2" width="$3"
+    if [[ -z "${pane}" || -z "${window}" ]]; then
+        tmux set-option -gu @agent-sidebar-pane \; \
+            set-option -gu @agent-sidebar-window
+    else
+        tmux set-option -g @agent-sidebar-pane "${pane}" \; \
+            set-option -g @agent-sidebar-window "${window}" \; \
+            set-option -g @agent-sidebar-width "${width}"
+    fi
+}
+
 # Whether a client runs inside one of this server's popups. A popup that
 # attaches a nested client (M-1, M-3) is a client too, and it is the most
 # recently active one while it is open, but you are looking through the
@@ -204,7 +224,10 @@ follow() {
         return 0
     fi
     local viewed window zoomed pane home panes pane_width width layout
-    width="$(setting width)"
+    width="${1:-}"
+    if [[ -z "${width}" ]]; then
+        width="$(setting width)"
+    fi
     viewed="$(viewed_window)"
     if [[ -z "${viewed}" ]]; then
         return 0
@@ -221,6 +244,7 @@ follow() {
             # so ask again where that is.
             tmux kill-pane -t "${pane}"
             pane=""
+            cache_sidebar "" "" ""
             viewed="$(viewed_window)"
             if [[ -z "${viewed}" ]]; then
                 return 0
@@ -235,7 +259,7 @@ follow() {
         return 0
     fi
     if [[ -z "${pane}" ]]; then
-        open_in "${window}" "${width}" >/dev/null
+        pane="$(open_in "${window}" "${width}")"
     elif [[ "${home}" != "${window}" ]]; then
         tmux join-pane -hbf -l "${width}" -d -s "${pane}" -t "${window}"
     elif ((pane_width != width)) && [[ "$(tmux display-message -p -t \
@@ -253,6 +277,48 @@ follow() {
             tmux set-option -p -t "${pane}" @agent-sidebar-cramped "${layout}"
         fi
     fi
+    if [[ -n "${pane}" ]]; then
+        cache_sidebar "${pane}" "${window}" "${width}"
+    fi
+}
+
+# The fast half of follow, for the two hooks that fire while tmux is putting
+# the new window on screen. It takes what follow cached rather than asking
+# the config file, whose reader costs more than the frame it would save.
+#
+# tmux has already drawn the window by the time either hook runs, so this
+# cannot stop the first frame from being full width. It can get the pane in
+# within a few milliseconds instead of after follow's two dozen processes.
+# follow still runs after it, as the one that knows about zoom, layouts and
+# a pane that has died, and it refreshes the cache.
+quick_follow() {
+    local window="$1" zoomed="$2" open="$3" pane="$4" home="$5" width="$6"
+    local client="$7" server="$8" seen
+    if [[ "${open}" != 1 || "${zoomed}" == 1 || -z "${window}" ||
+        "${home}" == "${window}" || -z "${pane}" || -z "${client}" ]]; then
+        return 0
+    fi
+    # A popup's nested client is the most recently active one, but you are
+    # looking through the client underneath it. follow asks the same.
+    if in_popup "${client}" "${server}"; then
+        return 0
+    fi
+    # The window event also fires for a change in a session this client is
+    # not looking at, and its window is not the one to follow.
+    if ! seen="$(tmux display-message -p -c "${client}" '#{window_id}' \
+        2>/dev/null)" || [[ "${seen}" != "${window}" ]]; then
+        return 0
+    fi
+    # The pane may have died since the option was written.
+    if ! home="$(tmux display-message -p -t "${pane}" '#{window_id}' \
+        2>/dev/null)" || [[ -z "${home}" || "${home}" == "${window}" ]]; then
+        return 0
+    fi
+    if [[ ! "${width}" =~ ^[0-9]+$ ]]; then
+        width="$(setting width)" || return 0
+    fi
+    tmux join-pane -hbf -l "${width}" -d -s "${pane}" -t "${window}" \; \
+        set-option -g @agent-sidebar-window "${window}"
 }
 
 toggle() {
@@ -284,6 +350,7 @@ toggle() {
         pane="$(open_in "${window}" "${width}")"
     fi
     tmux select-pane -t "${pane}"
+    cache_sidebar "${pane}" "${window}" "${width}"
 }
 
 close() {
@@ -293,6 +360,44 @@ close() {
     if [[ -n "${pane}" ]]; then
         tmux kill-pane -t "${pane}"
     fi
+    cache_sidebar "" "" ""
+}
+
+# Switch the client to TARGET, taking the sidebar with it when it is open.
+# Moving it and switching in one tmux command is what keeps the window you
+# left from being drawn without it, or the window you land on from being
+# drawn full width first: tmux applies both before it redraws.
+#
+# A zoomed window is left as it is, as follow leaves it; unzooming brings
+# the sidebar in. And when TARGET is already its window, switching is all
+# that is left to do.
+jump() {
+    local target="$1" pane home window zoomed width
+    if [[ "$(tmux show-options -gqv @agent-sidebar-open)" != 1 ]]; then
+        tmux switch-client -t "${target}"
+        return 0
+    fi
+    pane="$(sidebar_pane)"
+    if [[ -z "${pane}" ]]; then
+        tmux switch-client -t "${target}"
+        return 0
+    fi
+    read -r window zoomed <<<"$(tmux display-message -p -t "${target}" \
+        '#{window_id} #{window_zoomed_flag}' 2>/dev/null)" || true
+    home="$(tmux display-message -p -t "${pane}" '#{window_id}' \
+        2>/dev/null)" || true
+    if [[ -z "${window}" || -z "${home}" || "${zoomed}" == 1 ||
+        "${window}" == "${home}" ]]; then
+        tmux switch-client -t "${target}"
+        return 0
+    fi
+    width="$(tmux show-options -gqv @agent-sidebar-width)"
+    if [[ ! "${width}" =~ ^[0-9]+$ ]]; then
+        width="$(setting width)"
+    fi
+    tmux join-pane -hbf -l "${width}" -d -s "${pane}" -t "${window}" \; \
+        set-option -g @agent-sidebar-window "${window}" \; \
+        switch-client -t "${target}"
 }
 
 # Restoring a saved sidebar would bring back a plain shell squeezed into
@@ -500,7 +605,8 @@ logged_failure() {
 
 exit_quietly() {
     local status=$?
-    if ((status != 0)) && [[ "${quiet_command}" != follow ]]; then
+    if ((status != 0)) && [[ "${quiet_command}" != follow &&
+        "${quiet_command}" != quick-follow ]]; then
         notify "${quiet_command} failed (exit status ${status})" || true
     fi
     exit 0
@@ -614,7 +720,7 @@ new_worktree() {
             tmux send-keys -t "=${session}:" "${chosen}" Enter
         fi
     fi
-    tmux switch-client -t "=${session}"
+    jump "=${session}"
 }
 
 # new-worktree for an agent starting workers. Nothing takes over the screen,
@@ -715,7 +821,7 @@ review() {
         # Bracketed and without Enter: the comments land in the agent's
         # input for you to read over and send.
         tmux paste-buffer -p -d -b agent-sidebar-review -t "${pane}"
-        tmux switch-client -t "${pane}"
+        jump "${pane}"
     fi
     rm -f "${out}"
 }
@@ -781,7 +887,7 @@ open_session() {
     fi
     # switch-client needs a client to switch; from a plain shell, attach one.
     if [[ -n "${TMUX:-}" ]]; then
-        tmux switch-client -t "=${name}"
+        jump "=${name}"
     else
         tmux attach-session -t "=${name}"
     fi
@@ -807,6 +913,14 @@ locked() {
         if ! flock -n 8; then
             return 0
         fi
+        # Read the width now, before the main lock: the read costs more
+        # than the move, and jump, toggle and close wait on that lock. With
+        # the sidebar closed there is nothing to read.
+        local width=""
+        if [[ "$(tmux show-options -gqv @agent-sidebar-open)" == 1 ]]; then
+            width="$(setting width)"
+        fi
+        set -- follow "${width}"
     fi
     exec 9>"${lock}"
     flock -w 5 9
@@ -831,6 +945,20 @@ main() {
     toggle | close | follow)
         quietly "$1"
         locked "$1"
+        ;;
+    quick-follow)
+        # No lock: waiting behind a follow would cost the frame this saves.
+        # It reads the pane's window again just before joining, so the
+        # second of the two switch hooks sees the move and does nothing,
+        # and a follow that gets there first leaves it nothing to do.
+        need 9 "$@"
+        quietly quick-follow
+        quick_follow "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"
+        ;;
+    jump)
+        need 2 "$@"
+        quietly jump
+        locked jump "$2"
         ;;
     prune-resurrect)
         need 2 "$@"

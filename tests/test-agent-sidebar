@@ -394,7 +394,7 @@ async def app_cases(mod) -> list[tuple[str, bool, str]]:
         await pilot.press("enter")
         await pilot.pause(0.1)
         check("enter jumps to the agent's pane",
-              ("tmux", "switch-client", "-t", "%3") in fake.ran, fake.ran)
+              (mod.GLUE, "jump", "%3") in fake.ran, fake.ran)
 
         fake.rows = [row("dotfiles", "%2")]
         await rescan()
@@ -1543,11 +1543,11 @@ async def message_cases(mod) -> list[tuple[str, bool, str]]:
               fake.ran[-1] == (mod.GLUE, "thread", "3"), fake.ran[-1:])
         await press("enter")
         check("enter jumps to the pane it went to",
-              fake.ran[-1] == ("tmux", "switch-client", "-t", "%2"),
+              fake.ran[-1] == (mod.GLUE, "jump", "%2"),
               fake.ran[-1:])
         await press("home", "enter")
         check("or to its session, where the pane is gone",
-              fake.ran[-1] == ("tmux", "switch-client", "-t", "=koyr"),
+              fake.ran[-1] == (mod.GLUE, "jump", "=koyr"),
               fake.ran[-1:])
         fake.panes = {"%1": "hoyr"}
         count = len(fake.ran)

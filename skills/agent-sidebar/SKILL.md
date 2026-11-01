@@ -361,6 +361,7 @@ agent-sidebar-tmux config                     # nvim on config.toml in a popup t
 agent-sidebar-tmux toggle    # M-2
 agent-sidebar-tmux close
 agent-sidebar-tmux follow    # tmux hooks run this
+agent-sidebar-tmux jump <target>  # switch there, taking the sidebar first
 ```
 
 The bottom of the sidebar shows, for each Claude account a running agent is on, how much of its 5h and weekly limits is used and when each resets.

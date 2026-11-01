@@ -2144,10 +2144,10 @@ class AgentSidebar(App[None]):
         if self.selected() is None and self.project() in self._collapsed:
             self.action_expand()
             return
-        # switch-client to a pane lands on its session, window and the pane
-        # itself; the sidebar follows through tmux's hooks.
+        # jump moves the sidebar into the pane's window and switches in one
+        # tmux command, so neither window is drawn without it on the way.
         self.on_agent(lambda row: self.run_worker(
-            self._run("tmux", "switch-client", "-t", row["pane_id"])
+            self._run(GLUE, "jump", row["pane_id"])
         ))
 
     async def jump_to(self, message: Row) -> None:
@@ -2162,7 +2162,7 @@ class AgentSidebar(App[None]):
         else:
             self.bell()
             return
-        await self._run("tmux", "switch-client", "-t", target)
+        await self._run(GLUE, "jump", target)
 
     def action_thread(self) -> None:
         option = self.query_one("#messages", OptionList).highlighted_option
