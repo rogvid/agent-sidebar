@@ -87,11 +87,29 @@ check "a job finds the tools by name" same "$(cat "${scratch}/found")" "${repo}/
 check "tmux-resurrect leaves the sidebar out of its saves" \
     contains "$(t "${plain}" show-options -gqv @resurrect-hook-post-save-layout)" "prune-resurrect"
 
-# The pids of the deliver --watch running from this repository, once a
-# second one has had time to see the first and leave.
+# The pids of the deliver --watch this run's servers started, once a second
+# one has had time to see the first and leave. Other suites' watchers run
+# the same command until they next look for their server and find it gone;
+# the state folder each one was started with tells them apart. A second
+# watcher waits a second on the first before it leaves, so the count is
+# asked again until it is one, or until a second one is clearly staying.
 watchers() {
+    local pid pids deadline=$((SECONDS + 5))
     sleep 1
-    pgrep -f "bash ${repo}/bin/agent-msg deliver --watch" || true
+    while :; do
+        pids=""
+        for pid in $(pgrep -f "bash ${repo}/bin/agent-msg deliver --watch"); do
+            if tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null |
+                grep -qxF "XDG_STATE_HOME=${XDG_STATE_HOME}"; then
+                pids+="${pids:+ }${pid}"
+            fi
+        done
+        if [[ "$(wc -w <<<"${pids}")" -eq 1 ]] || ((SECONDS >= deadline)); then
+            printf '%s\n' "${pids}"
+            return
+        fi
+        sleep 0.2
+    done
 }
 watcher="$(watchers)"
 check "agent-msg deliver --watch runs, to paste queued messages" \
