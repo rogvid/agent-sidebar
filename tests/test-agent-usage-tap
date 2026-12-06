@@ -20,9 +20,10 @@ mkdir -p "${HOME}"
 readonly usage="${XDG_STATE_HOME}/agent-sidebar/usage"
 
 # Statusline input as Claude Code sends it, with only the fields that
-# matter here: FIVE_USED FIVE_RESET WEEK_USED WEEK_RESET.
+# matter here: FIVE_USED FIVE_RESET WEEK_USED WEEK_RESET, from session
+# ${session:-s}.
 input() {
-    printf '{"session_id":"s","model":{"display_name":"Opus"},"rate_limits":{"five_hour":{"used_percentage":%s,"resets_at":%s},"seven_day":{"used_percentage":%s,"resets_at":%s}}}' "$@"
+    printf '{"session_id":"%s","model":{"display_name":"Opus"},"rate_limits":{"five_hour":{"used_percentage":%s,"resets_at":%s},"seven_day":{"used_percentage":%s,"resets_at":%s}}}' "${session:-s}" "$@"
 }
 
 # The saved record for the account in folder $1, as compact JSON.
@@ -59,6 +60,10 @@ same() {
     [[ "$1" == "$2" ]] || { printf '      want %s\n      got  %s\n' "$2" "$1"; return 1; }
 }
 
+# An idle session heard the limits before the busy one below did.
+earlier="$(session=idle input 9 1790703000 60 1790942400)"
+"${tap}" <<<"${earlier}"
+
 in="$(input 13 1790703000 67 1790942400)"
 out="$("${tap}" cat <<<"${in}")"
 check "the wrapped statusline gets the input unchanged" same "${out}" "${in}"
@@ -76,7 +81,7 @@ check "without touching the default's" \
 
 # An idle session still hands on what it last heard, which can be behind a
 # busy one on the same account.
-"${tap}" <<<"$(input 9 1790703000 60 1790942400)"
+"${tap}" <<<"${earlier}"
 check "an older reading of the same window does not win" \
     same "$(saved "${HOME}/.claude")" "$(record 13 1790703000 67 1790942400)"
 "${tap}" <<<"$(input 20 1790703001 70 1790942400)"
@@ -113,6 +118,145 @@ echo 'not json' >"${file}"
 "${tap}" <<<"$(input 4 1790721000 74 1790942400)"
 check "nor does a saved file that is not JSON" \
     same "$(saved "${HOME}/.claude")" "$(record 4 1790721000 74 1790942400)"
+
+# Statusline input as Claude Code 2.1.337 sent it, recorded from a session
+# on 6 December 2026, with the paths and ids made up.
+recording="$(cat <<'EOF'
+{
+    "session_id": "SESSION",
+    "transcript_path": "/home/u/.claude/projects/-home-u-project/SESSION.jsonl",
+    "cwd": "/home/u/project",
+    "scratchpad_dir": "/tmp/claude-1000/s/1/scratchpad",
+    "prompt_id": "00000000-0000-4000-8000-000000000001",
+    "effort": {
+        "level": "medium"
+    },
+    "session_name": "Single word reply",
+    "model": {
+        "id": "claude-haiku-5-5",
+        "display_name": "Haiku 5.5"
+    },
+    "workspace": {
+        "current_dir": "/home/u/project",
+        "project_dir": "/home/u/project",
+        "added_dirs": []
+    },
+    "version": "2.1.337",
+    "output_style": {
+        "name": "default"
+    },
+    "cost": {
+        "total_cost_usd": 0.005326690000000001,
+        "total_duration_ms": 288951,
+        "total_api_duration_ms": 1917,
+        "total_lines_added": 0,
+        "total_lines_removed": 0
+    },
+    "context_window": {
+        "total_input_tokens": 42106,
+        "total_output_tokens": 4,
+        "context_window_size": 1000000,
+        "current_usage": {
+            "input_tokens": 2,
+            "output_tokens": 4,
+            "cache_creation_input_tokens": 25155,
+            "cache_read_input_tokens": 16949
+        },
+        "used_percentage": 11,
+        "remaining_percentage": 89
+    },
+    "exceeds_200k_tokens": false,
+    "prompt_cache": {
+        "warm": true,
+        "caching_observed": true,
+        "ttl": "1h",
+        "expires_at": 1796549348,
+        "requests": 1,
+        "misses": 0,
+        "expected_rebuilds": 0,
+        "hit_ratio": 0.40253170569515034,
+        "cache_write_tokens": 25155,
+        "miss_recache_tokens": 0,
+        "last_miss_at": null,
+        "last_miss_cause": null,
+        "miss_causes": {},
+        "recache_tokens_if_cold": 42106
+    },
+    "fast_mode": false,
+    "thinking": {
+        "enabled": true
+    },
+    "rate_limits": {
+        "five_hour": {
+            "used_percentage": 10,
+            "resets_at": 1796563200
+        },
+        "seven_day": {
+            "used_percentage": 1,
+            "resets_at": 1796990400
+        }
+    }
+}
+EOF
+)"
+
+# The recording with SESSION FIVE_USED FIVE_RESET WEEK_USED WEEK_RESET put
+# in. A FIVE_USED of - leaves the five hour window out, as Claude Code does
+# once it resets.
+reading() {
+    jq -c --arg session "$1" --arg five "$2" --arg five_reset "$3" \
+        --argjson week "$4" --argjson week_reset "$5" '
+        .session_id = $session
+        | .transcript_path |= sub("SESSION"; $session)
+        | .rate_limits = (if $five == "-" then {} else {five_hour: {
+                used_percentage: ($five | tonumber),
+                resets_at: ($five_reset | tonumber)}} end
+            + {seven_day: {used_percentage: $week, resets_at: $week_reset}})
+    ' <<<"${recording}"
+}
+# Statusline input of the recording's shape for the account in ~/.claude-max.
+max() {
+    CLAUDE_CONFIG_DIR="${HOME}/.claude-max" "${tap}" <<<"$(reading "$@")"
+}
+readonly five=1796563200 week=1796990400
+
+# A plan upgrade lowers the use within a window, and each session hears of
+# it with its next response.
+max idle 7 "${five}" 97 "${week}"
+max busy 8 "${five}" 97 "${week}"
+max busy 9 "${five}" 1 "${week}"
+check "a session whose reading drops makes the account's drop" \
+    same "$(saved "${HOME}/.claude-max")" "$(record 9 "${five}" 1 "${week}")"
+max idle 7 "${five}" 97 "${week}"
+check "an idle session repeating an older, higher reading does not raise it" \
+    same "$(saved "${HOME}/.claude-max")" "$(record 9 "${five}" 1 "${week}")"
+max idle - - 97 "${week}"
+check "nor once its five hour window has reset and only the week is left" \
+    same "$(saved "${HOME}/.claude-max")" "$(record 9 "${five}" 1 "${week}")"
+max busy 2 "$((five + 18000))" 1 "${week}"
+check "a new window still replaces the last" \
+    same "$(saved "${HOME}/.claude-max")" "$(record 2 "$((five + 18000))" 1 "${week}")"
+max idle 7 "${five}" 97 "${week}"
+check "which the idle session cannot take back" \
+    same "$(saved "${HOME}/.claude-max")" "$(record 2 "$((five + 18000))" 1 "${week}")"
+
+# What a session last sent is only kept while it could still win.
+max busy 3 "$((five + 18000))" 0 "$((week + 604800))"
+file="$(grep -l "\"${HOME}/.claude-max\"" "${usage}"/*.json)"
+check "a session is forgotten once the account has newer windows than all of it" \
+    same "$(jq -c keys "${usage}/sessions/$(basename "${file}")" 2>&1)" '["busy"]'
+
+# The tap before this one kept the highest reading in a window and no record
+# of the sessions, so it left the account at 97 after the upgrade.
+file="${usage}/claude-$(printf '%s' "$(realpath -m "${HOME}/.claude-old")" \
+    | md5sum | cut -c1-16).json"
+jq -nc --arg folder "$(realpath -m "${HOME}/.claude-old")" \
+    --argjson limits "$(record 7 "${five}" 97 "${week}")" \
+    '{harness: "claude", folder: $folder} + $limits' >"${file}"
+CLAUDE_CONFIG_DIR="${HOME}/.claude-old" "${tap}" \
+    <<<"$(reading fresh 9 "${five}" 1 "${week}")"
+check "a fresh session replaces what the tap before this one left" \
+    same "$(saved "${HOME}/.claude-old")" "$(record 9 "${five}" 1 "${week}")"
 
 out="$("${tap}" cat <<<'not json')"
 check "input that is not JSON still reaches the statusline" same "${out}" "not json"
