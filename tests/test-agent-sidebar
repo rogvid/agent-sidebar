@@ -1862,9 +1862,9 @@ def main() -> int:
            "" if ok else f"got={unknown!r}")
 
     merged_rot = mod.badges(
-        row("koyr", "%1", context="488.7k", context_level="rot"),
+        row("koyr", "%1", context="557.3k", context_level="rot"),
         {"number": 12, "state": "MERGED", "draft": False})
-    ok = (merged_rot.plain == "#12 488.7k"
+    ok = (merged_rot.plain == "#12 557.3k"
           and [str(span.style) for span in merged_rot.spans]
           == [mod.PR_COLOR["MERGED"], mod.CONTEXT_COLOR["rot"]])
     report("badges", "merged pull request and rotting context", ok,

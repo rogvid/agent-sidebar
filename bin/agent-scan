@@ -51,8 +51,8 @@ agent pane: two agents editing one tree overwrite each other silently.
 --json prints the same rows, in the same order, as a JSON list of objects
 for tools that lay them out themselves (agent-sidebar). Names are not cut
 short there, and each row also carries the pane's tmux id, its working
-directory, how far into context rot it is (`context_level`: ok, warn, rot,
-or unknown), and `message_full`: the whole of what the pane last said, where
+directory, whether its context is past rot (`context_level`: rot from 500k
+tokens, else ok, or unknown), and `message_full`: the whole of what the pane last said, where
 `message` is the first line of it, cut short, such as all of a recap, and
 `draft`: unsent text in its input box ("" when the box is empty or not one
 agent-scan can read), and `started`: when its harness process started, in
@@ -141,11 +141,13 @@ STATE_ORDER = {
     "limited": 5,
 }
 
-# Context rot: the further past these a session is, the less its earlier
-# turns are really informing the current one. Thresholds are absolute
-# tokens, not a fraction of the model's window, because rot is a property
-# of how much has been said, not of how much room is left.
-CTX_WARN, CTX_ROT = 100_000, 400_000
+# Context rot: past this, a session's earlier turns are no longer really
+# informing the current one. It is absolute tokens, not a fraction of the
+# model's window, because rot is a property of how much has been said, not
+# of how much room is left. One line, at 500k, and no warning before it:
+# Rogvi's rule since 11 December 2026 (hugin PR #69) is that no session is
+# stopped or handed over below 500k for its context alone.
+CTX_ROT = 500_000
 
 # How much of the pane bottom counts as live UI. Claude's footer block is
 # roughly 8 lines (input box borders, statusline, hints), and the spinner
@@ -1168,15 +1170,11 @@ def context_level(text: str) -> str:
     tokens = context_tokens(text)
     if tokens is None:
         return "unknown"
-    if tokens >= CTX_ROT:
-        return "rot"
-    return "warn" if tokens >= CTX_WARN else "ok"
+    return "rot" if tokens >= CTX_ROT else "ok"
 
 
 def context_color(text: str) -> str:
-    return {
-        "unknown": MUTED, "rot": RED, "warn": YELLOW, "ok": GREEN,
-    }[context_level(text)]
+    return {"unknown": MUTED, "rot": RED, "ok": GREEN}[context_level(text)]
 
 
 def parse_context(lines: list[str]) -> str:

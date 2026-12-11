@@ -81,7 +81,7 @@ Fields:
 - `agent` and `harness` - both the harness name: `claude`, `codex`, `opencode` or `pi`.
 - `role` - only the harness's `--agent NAME` (lowercased), `""` when started without one. `opencode` without `--agent` reports `build`.
 - `changes` - `+A -D` lines from the pane's statusline `(+A,-D)`, else from `git diff` (staged + unstaged); `+N untracked` when only untracked files; `∅` when clean; `-` when unknown (not a git repo).
-- `context` - context size from the statusline (`91.6k`, `1.2M`), `-` when unknown. `context_level` is `ok`, `warn` (>= 100k), `rot` (>= 400k) or `unknown`.
+- `context` - context size from the statusline (`91.6k`, `1.2M`), `-` when unknown. `context_level` is `rot` (>= 500k, the one context threshold Rogvi set in hugin PR #69), `ok` below it, or `unknown`.
 - `duration` - how long in the current state, `-` when the screen does not show it. `since` is the same in seconds, or `null`.
 - `block` - the 5h usage block from the statusline (account-wide), `-` when not shown.
 - `weekly` - `NN%` of the weekly limit when the harness shows that notice, else `-`.

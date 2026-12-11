@@ -128,7 +128,9 @@ STATE_ORDER = (
 BUSY = frozenset({"running", "delegated"})
 ATTENTION = frozenset({"blocked", "interrupted", "done"})
 PR_COLOR = {"OPEN": "green", "MERGED": "magenta", "CLOSED": "red"}
-CONTEXT_COLOR = {"warn": "yellow", "rot": "red"}
+# The context badge shows only once a session is past rot (agent-scan:
+# CTX_ROT, 500k), so the only level with a colour is that one.
+CONTEXT_COLOR = {"rot": "red"}
 MUTED = "color(245)"
 HERE = "▌"
 # The empty part of a usage meter: as quiet as the rules.
@@ -1492,9 +1494,8 @@ class Help(ModalScreen[None]):
             ("open", PR_COLOR["OPEN"]), " ", ("draft", MUTED), " ",
             ("merged", PR_COLOR["MERGED"]), " ",
             ("closed", PR_COLOR["CLOSED"]), "\n",
-            ("240k", "bold"), " context past\n     ",
-            ("100k", CONTEXT_COLOR["warn"]), " ",
-            ("400k", CONTEXT_COLOR["rot"]), " tokens\n",
+            ("512k", "bold"), " context past\n     ",
+            ("500k", CONTEXT_COLOR["rot"]), " tokens\n",
             ("▌", "bold"), "    in this window\n",
             ("!", "bold red"), "    shares a working tree\n",
             (f"{UNREAD}2", "bold"), "   unread messages\n",

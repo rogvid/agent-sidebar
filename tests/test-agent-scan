@@ -675,13 +675,12 @@ BLOCK_CASES = (
     ("opencode has none", OPENCODE_IDLE, None),
 )
 
-# Context rot bands: green below 100k, yellow below 400k, red at or above.
+# Context rot: green below 500k, red at or above, with no band between.
 COLOR_CASES = (
     ("fresh", "72.0k", "GREEN"),
-    ("just under the warn line", "99.9k", "GREEN"),
-    ("warn line is inclusive", "100.0k", "YELLOW"),
-    ("getting long", "337.6k", "YELLOW"),
-    ("rot line is inclusive", "400k", "RED"),
+    ("long but not rotting", "337.6k", "GREEN"),
+    ("just under the rot line", "499.9k", "GREEN"),
+    ("rot line is inclusive", "500k", "RED"),
     ("rotten", "557.3k", "RED"),
     ("megatokens", "1.2M", "RED"),
     ("opencode's uppercase suffix", "12.4K", "GREEN"),
@@ -1124,10 +1123,20 @@ FIT_CASES = (
 # the context column.
 CONTEXT_LEVEL_CASES = (
     ("fresh session", "10.0k", "ok"),
-    ("at the warning line", "100k", "warn"),
-    ("past rot", "488.7k", "rot"),
+    ("once a warning, now ok", "100k", "ok"),
+    ("once rot, now ok", "488.7k", "ok"),
+    ("past rot", "557.3k", "rot"),
     ("only a percentage", "58%", "unknown"),
     ("nothing on screen", "-", "unknown"),
+)
+
+# The rot line read off a recorded claude pane, its statusline carrying
+# what ccstatusline prints for a token count: `formatTokens` rounds to one
+# decimal of k (ccstatusline 2.2.27), so 499,949 tokens is `499.9k` and
+# 500,000 is `500.0k`, the first count it draws as 500k.
+ROT_LINE_CASES = (
+    ("499,949 tokens, 499.9k", "499.9k", "ok"),
+    ("500,000 tokens, 500.0k", "500.0k", "rot"),
 )
 
 # The status bar's counts: one per state that has agents, most urgent first,
@@ -1636,6 +1645,14 @@ def main() -> int:
         print(f"{'ok  ' if ok else 'FAIL'}  ctxlevel {name:36} "
               f"want={want:8} got={got}")
 
+    for name, shown, want in ROT_LINE_CASES:
+        sample = CLAUDE_IDLE.replace("Ctx: 145.3k", f"Ctx: {shown}")
+        got = mod.context_level(mod.parse_context(mod.visible_lines(sample)))
+        ok = got == want
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'}  rotline  {name:36} "
+              f"want={want:8} got={got}")
+
     for name, states, want in TMUX_CASES:
         got = mod.render_tmux([row(state=st) for st in states])
         ok = got == want
@@ -1777,7 +1794,7 @@ def main() -> int:
              + len(COLLAPSE_CASES) + len(PROJECT_CASES)
              + len(IDENTITY_CASES) + 2 * len(CHANGES_CASES)
              + len(FIT_CASES) + 1
-             + len(TARGET_CASES) + 1 + 4 + len(CONTEXT_LEVEL_CASES)
+             + len(TARGET_CASES) + 1 + 4 + len(CONTEXT_LEVEL_CASES) + len(ROT_LINE_CASES)
              + len(TMUX_CASES) + len(TMUX_HIDDEN_CASES) + 3
              + len(PANE_CASES) + 10)
     print(f"\n{total - failures}/{total} passed")
