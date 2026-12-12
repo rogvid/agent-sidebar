@@ -6,8 +6,9 @@
 # The agents are stand-ins named after harnesses, so agent-scan lists them
 # and reads their state off the screen: one waits at a prompt with
 # bracketed paste on and records every byte it is sent (`claude draft` has
-# unsent text in its input box, and `claude suggest` a dim suggested
-# prompt), one sits on a permission dialog. `codex draft` and `opencode
+# unsent text in its input box, `claude suggest` a dim suggested prompt,
+# and `claude screen FILE` shows a pane claude drew, recorded live, such as
+# its trust dialog), one sits on a permission dialog. `codex draft` and `opencode
 # draft` have unsent text in input of their own shape, and `codex idle`
 # only codex's dim placeholder.
 #
@@ -37,6 +38,13 @@ cat >"${scratch}/bin/claude" <<EOF
 #!/bin/bash
 # A pane started again keeps the old screen until something clears it.
 printf '\e[H\e[2J'
+if [[ "\${1:-}" == screen ]]; then
+    # Without its trailing newlines, which would scroll its top row away.
+    printf '%s' "\$(cat "\$2")"
+    stty raw -echo
+    cat >"${received}/\${TMUX_PANE#%}"
+    exit
+fi
 rule="\$(printf '─%.0s' {1..60})"
 if [[ "\${1:-}" == draft ]]; then
     printf '%s\n' "\${rule}" "❯ half a thought" "\${rule}"
@@ -394,16 +402,67 @@ nudged_to() {
     jq -c --argjson id "$1" 'select(.id == $id) | .pane' "${nudged}" 2>/dev/null
 }
 
+# --- refused while blocked on a dialog ---
+
+before="$(count)"
+out="$(msg send "${dialog}" "yes please" 2>&1)" && status=0 || status=$?
+check "a message to an agent blocked on a dialog is refused, exiting 6" \
+    same "${status}" 6
+check "saying which pane and which dialog" \
+    has "${out}" "agent-msg: ${dialog} (app-feat-y) is waiting on a dialog: Do you want to run this command?"
+check "that only the person there may answer it, and nothing was sent" \
+    has "${out}" "Only the person at that pane may answer it, so agent-msg types nothing into it: nothing was sent, logged or queued."
+check "and what to do instead" \
+    has "${out}" "Tell the person you work for that it is waiting, and send again once it is answered."
+check "its dialog gets no text and no key" same "$(got "${dialog}")" ""
+check "and nothing is logged or queued" same "$(count)" "${before}"
+
+# claude's own dialogs as recorded from a live pane: the trust dialog, with
+# its hint row in lower case, and the first-run theme picker, which has
+# none.
+fixtures="${repo}/tests/fixtures/agent-scan"
+trusting="$(start app-trust "claude screen ${fixtures}/claude-2.1.346-trust-repo-subfolder.txt")"
+theming="$(start app-theme "claude screen ${fixtures}/claude-2.1.346-theme-picker.txt")"
+wait_for "${trusting}" 'esc to cancel'
+wait_for "${theming}" 'Syntax theme'
+out="$(msg send "${trusting}" "1" 2>&1)" && status=0 || status=$?
+check "the trust dialog is refused" same "${status}" 6
+check "named by its question" \
+    has "${out}" "agent-msg: ${trusting} (app-trust) is waiting on a dialog: Quick safety check: Is this a project you created or one you trust?"
+check "and gets nothing" same "$(got "${trusting}")" ""
+out="$(msg send "${theming}" "hello" 2>&1)" && status=0 || status=$?
+check "so is the first-run theme picker" same "${status}" 6
+check "named by its title" \
+    has "${out}" "agent-msg: ${theming} (app-theme) is waiting on a dialog: Choose the text style that looks best with your terminal"
+check "which gets nothing either" same "$(got "${theming}")" ""
+# A reply goes the same way: here to a sender whose pane has come to show
+# the trust dialog since.
+id="$(next)"
+TMUX_PANE="${trusting}" agent-msg send "${worker}" "a question" >/dev/null
+before="$(count)"
+out="$(as_worker reply "${id}" "an answer" 2>&1)" && status=0 || status=$?
+check "a reply to a pane blocked on a dialog is refused the same way" \
+    same "${status}" 6
+check "saying so" \
+    has "${out}" "agent-msg: ${trusting} (app-trust) is waiting on a dialog: Quick safety check: Is this a project you created or one you trust?"
+check "with nothing pasted" same "$(got "${trusting}")" ""
+check "or logged" same "$(count)" "${before}"
+
+# A message queued for another reason, whose pane comes to show a dialog
+# before deliver gets to it, waits for the dialog to go.
+t respawn-pane -k -t "${dialog}" 'claude draft'
+wait_for "${dialog}" 'half a thought'
 id="$(next)"
 out="$(msg send "${dialog}" "yes please")"
-check "a message to a blocked agent is queued, saying why" \
-    has "${out}" "queued msg ${id} for app-feat-y ${dialog}: ${dialog} is blocked on a dialog (Do you want to run this command?)."
+check "a message to a pane with unsent text is queued" \
+    has "${out}" "queued msg ${id} for app-feat-y ${dialog}: ${dialog} has unsent text in its input."
 check "and that nothing will paste it while no deliver --watch runs" \
     has "${out}" "No agent-msg deliver --watch is running"
-check "its dialog gets nothing" same "$(got "${dialog}")" ""
 check "it is logged, to be pushed" same "$(field "${id}" .push)" true
+t respawn-pane -k -t "${dialog}" codex
+wait_for "${dialog}" 'Esc to cancel'
 agent-msg deliver
-check "deliver leaves it queued while the dialog is up" \
+check "deliver leaves it queued while a dialog is up" \
     same "$(got "${dialog}") $(delivered_to "${id}")" " "
 # The dialog answered: the same pane, now at its prompt.
 t respawn-pane -k -t "${dialog}" claude
@@ -455,8 +514,8 @@ check "codex's dim placeholder is nobody's typing, so it is pasted" \
 # session, but not back to its own sender.
 alone="$(start app-pair claude)"
 wait_for "${alone}" '❯'
-gone="$(t split-window -d -t "${alone}" -P -F '#{pane_id}' codex)"
-wait_for "${gone}" 'Esc to cancel'
+gone="$(t split-window -d -t "${alone}" -P -F '#{pane_id}' 'claude draft')"
+wait_for "${gone}" 'half a thought'
 id="$(next)"
 TMUX_PANE="${alone}" agent-msg send "${gone}" "to my neighbour" >/dev/null
 t kill-pane -t "${gone}"
