@@ -630,6 +630,21 @@ TYPED_TWO_ROWS = CLAUDE_IDLE.replace(
 # The new dialogs, quoted by a transcript with the input box under them.
 QUOTED_TRUST_DIALOG = CLAUDE_TRUST_FOLDER.rstrip() + "\n" + CLAUDE_IDLE
 QUOTED_THEME_PICKER = CLAUDE_THEME_PICKER.rstrip() + "\n" + CLAUDE_IDLE
+# An opencode pane whose transcript quotes such a list, while it is limited
+# or retrying: its footer then has no input bar, and its box's `╹▀▀▀` rule
+# is all that is under the list.
+OPENCODE_QUOTING_MENU = """     The new trust dialog reads:
+
+     ❯ No, exit
+       Yes, I trust this folder
+
+     and agent-scan read it as done.
+
+  ┃
+  ┃
+"""
+OPENCODE_LIMITED_QUOTING_MENU = OPENCODE_QUOTING_MENU + OPENCODE_LIMITED
+OPENCODE_RETRYING_QUOTING_MENU = OPENCODE_QUOTING_MENU + OPENCODE_RETRYING
 QUOTED_LOWER_KEY_HINTS = CLAUDE_IDLE.replace(
     "✻ Worked for 15s · done 7:58 PM", "enter to confirm · esc to cancel")
 
@@ -694,6 +709,10 @@ STATE_CASES = (
     ("done pane quoting new trust dialog", QUOTED_TRUST_DIALOG, "done"),
     ("done pane quoting theme picker", QUOTED_THEME_PICKER, "done"),
     ("done pane quoting lower key hints", QUOTED_LOWER_KEY_HINTS, "done"),
+    ("opencode limited, quoting a ❯ list", OPENCODE_LIMITED_QUOTING_MENU,
+     "limited"),
+    ("opencode retrying, quoting a ❯ list", OPENCODE_RETRYING_QUOTING_MENU,
+     "running"),
 )
 
 # Which of the two ways of knowing a claude dialog sees each pane: its
@@ -1863,7 +1882,7 @@ def main() -> int:
     print(f"{'ok  ' if ok else 'FAIL'}  pane     {'the status bar leaves it out':36} "
           f"{'ok' if ok else f'want={shown} got={status_bar!r}'}")
 
-    total = (len(STATE_CASES) + len(CONTEXT_CASES) + len(DRAFT_CASES) + len(STYLED_DRAFT_CASES)
+    total = (len(STATE_CASES) + len(SHAPE_CASES) + len(CONTEXT_CASES) + len(DRAFT_CASES) + len(STYLED_DRAFT_CASES)
              + len(STYLED_CODEX_CASES)
              + len(AGE_CASES)
              + len(BLOCK_CASES) + len(COLOR_CASES) + len(DURATION_CASES)

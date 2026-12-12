@@ -729,16 +729,18 @@ def claude_menu(lines: list[str]) -> int | None:
     trust this folder`) and the first-run theme picker, which has no
     key-hint row at all, read as dialogs. The prompt box's own `❯` row has
     the box's bottom rule under it, and so does any option list a
-    transcript quotes. Only the lowest cursor row is looked at: anything
-    above it is further from the bottom still.
+    transcript quotes: claude's `─` rule, or the `╹▀▀▀` rule of opencode's
+    box, whose footer has no input bar while it is limited or retrying.
+    Only the lowest cursor row is looked at: anything above it is further
+    from the bottom still.
     """
     cursor = next((i for i in range(len(lines) - 1, -1, -1)
                    if MENU_CURSOR_RE.match(lines[i])), None)
     if cursor is None:
         return None
     below = lines[cursor + 1:]
-    if any(BORDER_RE.match(line) or INPUT_BAR_RE.search(line)
-           for line in below):
+    if any(BORDER_RE.match(line) or OPENCODE_BOX_END_RE.match(line)
+           or INPUT_BAR_RE.search(line) for line in below):
         return None
     marker = lines[cursor].index("❯")
     label = MENU_CURSOR_RE.match(lines[cursor]).end()
