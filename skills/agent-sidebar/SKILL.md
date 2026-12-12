@@ -204,11 +204,12 @@ done: logout button added and committed on feat/login
 A message that cannot be pasted yet is queued rather than lost, and pasted as soon as it can be by `agent-msg deliver --watch`, which the tmux plugin keeps running:
 
 ```text
-queued msg 19 for shop-feat-login %42: %42 is blocked on a dialog (Do you want to run this command?).
+queued msg 19 for shop-feat-login %42: %42 has unsent text in its input.
 agent-msg deliver pastes it once that clears, and tells you if it still waits in 10m.
 ```
 
-It waits while the pane is `blocked` (its dialog would take the paste as its answer), while the pane has unsent text in its input box (someone is writing there), for the first 10 seconds of a harness just started (it is not listening yet), and while the pane is gone, until an agent other than you runs in its session again.
+It waits while the pane has unsent text in its input box (someone is writing there), for the first 10 seconds of a harness just started (it is not listening yet), and while the pane is gone, until an agent other than you runs in its session again.
+A message already queued whose pane is `blocked` on a dialog by the time it could be pasted waits for the dialog to go.
 A message queued for more than a day is not pasted any more and stays in the recipient's inbox.
 
 If it still waits after 10 minutes, a note saying so and why is pasted into your pane, once:
@@ -234,9 +235,16 @@ agent-msg log --json                   # a JSON list; inbox --json adds "unread"
 Rules:
 - **Address with `pane_id` (`%12`).** `send` takes nothing else.
 - `send` refuses, with a non-zero exit and the reason, a pane `agent-scan` does not list (in a shell, Enter runs the text) and your own pane. Nothing is pasted or logged then.
+- `send` and `reply` refuse a pane `agent-scan` sees `blocked` on a dialog (a permission prompt, the trust dialog, the first-run theme picker), exiting 6 with the dialog's question. Its dialog would take the paste and Enter as its answer, and only the person at that pane may give one. Nothing is pasted, logged or queued:
+  ```text
+  agent-msg: %42 (shop-feat-login) is waiting on a dialog: Do you want to run this command?
+  Only the person at that pane may answer it, so agent-msg types nothing into it: nothing was sent, logged or queued.
+  Tell the person you work for that it is waiting, and send again once it is answered.
+  ```
+  Tell the user now, naming the session, the pane and the dialog, and send again once they have answered it.
 - A reply to a message sent from a pane that runs no agent, such as a shell, is only logged; they read it with `agent-msg inbox`.
-- **Queued is handled.** Do not send it again, and do not get round the queue with raw tmux: a blocked pane's dialog is not yours to answer.
-- **Tell the user what a queue is waiting on them for.** When a message is queued because its pane is blocked on a dialog, or is gone with no agent in its session to take it, tell the user now, naming the session, the pane and the reason: only they can clear it. Unsent text in a pane's input means someone is writing there, most likely the user, so only mention it. Tell them again when a note says it still waits, and say what the wait holds up for you.
+- **Queued is handled.** Do not send it again, and do not get round the queue or a refusal with raw tmux: a blocked pane's dialog is not yours to answer.
+- **Tell the user what a queue is waiting on them for.** When a message waits because its pane is blocked on a dialog, or is gone with no agent in its session to take it, tell the user now, naming the session, the pane and the reason: only they can clear it. Unsent text in a pane's input means someone is writing there, most likely the user, so only mention it. Tell them again when a note says it still waits, and say what the wait holds up for you.
 - If `send` or `reply` says no `agent-msg deliver --watch` is running, the plugin is not loaded; tell the user, since queued messages then wait in the inbox.
 - **Do not reply just to acknowledge.** A reply wakes its receiver, so `ok`, `thanks` and `noted` cost a turn and invite one back. Reply when you are asked something, or when the answer is the result the sender is waiting on.
 - After sending something that wants an answer, end your turn: the reply is pasted into your pane when it comes.

@@ -7,9 +7,11 @@
 #   send PANE [TEXT...]      paste TEXT (else stdin) into PANE's agent and
 #                            submit it, under a header saying who sent it
 #                            and how to answer; queued while PANE cannot
-#                            take it (see Delivery)
+#                            take it, refused while it is blocked on a
+#                            dialog (see Delivery)
 #   reply ID [TEXT...]       answer message ID: delivered to its sender's
-#                            pane the same way, when an agent runs there
+#                            pane the same way, when an agent runs there,
+#                            and refused the same way
 #   verify ID [TEXT...|-]    check that message ID is in the log and was
 #                            sent to you, and print its logged text; with
 #                            TEXT (or - for stdin), also that it matches.
@@ -68,9 +70,15 @@
 #
 # Delivery. Only a pane agent-scan lists as an agent is pasted into: in a
 # shell, Enter would run the text. So send refuses a pane that runs no
-# agent, and a reply to one is only logged, for its inbox. A message is
-# also held back from a pane that is blocked, because its dialog would take
-# the paste as its answer, and from one with unsent text in its input box,
+# agent, and a reply to one is only logged, for its inbox.
+# Nothing is ever pasted into a pane agent-scan sees blocked on a dialog: a
+# permission prompt, the trust dialog, the first-run theme picker. The
+# dialog would take the paste and its Enter as its answer, and only the
+# person at that pane may give one. So send and reply refuse such a pane,
+# exiting 6 with the dialog's question and what to do, and nothing is
+# pasted, logged or queued. A message already queued whose pane is blocked
+# by the time deliver comes to it stays queued until the dialog is gone.
+# A message is also held back from a pane with unsent text in its input box,
 # because someone is writing there and the paste would land in the middle
 # of their words, and from a harness started moments ago, which is not
 # listening yet and would lose it. Held back, it is queued: logged, and
@@ -287,7 +295,8 @@ route() {
         def checked($pane): row($pane) as $row
             | if $row == null then {wait: "\($pane) runs no agent"}
               elif $row.state == "blocked"
-              then {wait: "\($pane) is blocked on a dialog (\($row.message))", busy: true}
+              then {wait: "\($pane) is blocked on a dialog (\($row.message))", busy: true,
+                    blocked: $pane, dialog: $row.message}
               elif ($row.draft // "") != ""
               then {wait: "\($pane) has unsent text in its input", busy: true}
               elif ($row.started // 0 | floor) > $since
@@ -304,6 +313,21 @@ route() {
                   elif $agents == [] then {wait: "\($pane) is gone and no agent runs in \($session)"}
                   else {wait: "\($pane) is gone and \($session) runs more than one agent"} end
             end'
+}
+
+# Refuse, before anything is logged, a message from FROM to TO that would
+# be pasted into a pane blocked on a dialog, by agent-scan's ROWS.
+refuse_blocked() {
+    local rows="$1" from="$2" to="$3" routed
+    routed="$(jq -nc --argjson from "${from}" --argjson to "${to}" \
+        '{from: $from, to: $to}' | route "${rows}")"
+    [[ "$(jq -r '.blocked // ""' <<<"${routed}")" != "" ]] || return 0
+    jq -r --arg session "$(jq -r .session <<<"${to}")" '
+        "agent-msg: \(.blocked) (\($session)) is waiting on a dialog: \(.dialog)",
+        "Only the person at that pane may answer it, so agent-msg types nothing into it: nothing was sent, logged or queued.",
+        "Tell the person you work for that it is waiting, and send again once it is answered."' \
+        <<<"${routed}" >&2
+    exit 6
 }
 
 # Paste MESSAGE into PANE under its header and record it delivered; the
@@ -358,6 +382,7 @@ send() {
     rows="$(agent-scan --json)"
     [[ "$(jq --arg pane "${target}" 'any(.[]; .pane_id == $pane)' <<<"${rows}")" == true ]] ||
         die "${target} (${session}) runs no agent that agent-scan knows; a paste would go to whatever runs there"
+    refuse_blocked "${rows}" "${from}" "${to}"
 
     lock
     id="$(next_id)"
@@ -386,6 +411,7 @@ reply() {
         [[ "$(jq --arg pane "${pane}" 'any(.[]; .pane_id == $pane)' <<<"${rows}")" != true ]]; then
         push=false
     fi
+    [[ "${push}" == false ]] || refuse_blocked "${rows}" "${from}" "${to}"
 
     lock
     id="$(next_id)"

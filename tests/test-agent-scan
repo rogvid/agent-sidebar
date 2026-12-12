@@ -13,7 +13,9 @@
 Every sample below is a real `tmux capture-pane` tail, trimmed to the live
 UI region: claude 2.1.247/2.1.248/2.1.250/2.1.270/2.1.284 and opencode
 1.18.23/1.18.31 across the five states, pi 0.79.0 idle, running and in
-its selectors, and codex 0.166.0 from its own vt100 snapshot tests. The
+its selectors, and codex 0.166.0 from its own vt100 snapshot tests;
+claude 2.1.346's trust dialog and first-run theme picker are whole panes,
+kept in tests/fixtures/agent-scan. The
 drafts are live: codex 0.166.0, opencode 1.18.30 and pi 0.79.0 with text
 typed and not sent.
 They are the regression net for the patterns in agent-scan, which are the
@@ -289,6 +291,27 @@ How should the step registry get populated?
   Chat about this
 
 Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel"""
+
+# Whole panes, recorded live and kept as files under tests/fixtures: the
+# trust dialog of claude 2.1.346 in a fresh folder; in a folder inside a git
+# repository, where it asks to trust the repository too; that again on a
+# pane 44 columns wide; and its first-run theme picker, which has no
+# key-hint row at all and draws a preview under its options. Each was
+# recorded on a tmux server of its own, and no key was pressed in it. The
+# trust dialog above is the older one, numbered and in title case.
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "agent-scan"
+
+
+def fixture(name: str) -> str:
+    return (FIXTURES / name).read_text()
+
+
+CLAUDE_TRUST_FOLDER = fixture("claude-2.1.346-trust-folder.txt")
+CLAUDE_TRUST_REPO = fixture("claude-2.1.346-trust-repo-subfolder.txt")
+CLAUDE_TRUST_NARROW = fixture("claude-2.1.346-trust-repo-subfolder-narrow.txt")
+CLAUDE_THEME_PICKER = fixture("claude-2.1.346-theme-picker.txt")
+TRUST_QUESTION = ("Quick safety check: Is this a project you created or one "
+                  "you trust?")
 
 # opencode's footer keeps going past the interrupt hint, and says
 # `esc interrupt` rather than claude's `esc to interrupt`.
@@ -599,6 +622,31 @@ QUOTED_DONE = """  ⎿  === %26
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"""
 # What the old pattern set got wrong: the mode hint contains "permissions".
 TYPED_NUMBERED_LINE = CLAUDE_IDLE.replace("❯", "❯ 1. do this thing", 1)
+# A draft two rows long has the shape of an unnumbered option list - a `❯`
+# row and a row under it at its label's column - but the input box's rule
+# is under it.
+TYPED_TWO_ROWS = CLAUDE_IDLE.replace(
+    "❯", "❯ first row of a draft\n  and its second row", 1)
+# The new dialogs, quoted by a transcript with the input box under them.
+QUOTED_TRUST_DIALOG = CLAUDE_TRUST_FOLDER.rstrip() + "\n" + CLAUDE_IDLE
+QUOTED_THEME_PICKER = CLAUDE_THEME_PICKER.rstrip() + "\n" + CLAUDE_IDLE
+# An opencode pane whose transcript quotes such a list, while it is limited
+# or retrying: its footer then has no input bar, and its box's `╹▀▀▀` rule
+# is all that is under the list.
+OPENCODE_QUOTING_MENU = """     The new trust dialog reads:
+
+     ❯ No, exit
+       Yes, I trust this folder
+
+     and agent-scan read it as done.
+
+  ┃
+  ┃
+"""
+OPENCODE_LIMITED_QUOTING_MENU = OPENCODE_QUOTING_MENU + OPENCODE_LIMITED
+OPENCODE_RETRYING_QUOTING_MENU = OPENCODE_QUOTING_MENU + OPENCODE_RETRYING
+QUOTED_LOWER_KEY_HINTS = CLAUDE_IDLE.replace(
+    "✻ Worked for 15s · done 7:58 PM", "enter to confirm · esc to cancel")
 
 STATE_CASES = (
     ("claude done", CLAUDE_IDLE, "done"),
@@ -620,6 +668,10 @@ STATE_CASES = (
     ("claude blocked (edit dialog)", CLAUDE_WAITING_EDIT, "blocked"),
     ("claude blocked (trust dialog)", CLAUDE_WAITING_TRUST, "blocked"),
     ("claude blocked (question w/ preview)", CLAUDE_ASKING_PREVIEW, "blocked"),
+    ("claude blocked (new trust dialog)", CLAUDE_TRUST_FOLDER, "blocked"),
+    ("claude blocked (trust, in a repo)", CLAUDE_TRUST_REPO, "blocked"),
+    ("claude blocked (trust, narrow)", CLAUDE_TRUST_NARROW, "blocked"),
+    ("claude blocked (first-run theme)", CLAUDE_THEME_PICKER, "blocked"),
     ("opencode done", OPENCODE_IDLE, "done"),
     ("opencode running", OPENCODE_RUNNING, "running"),
     ("opencode blocked", OPENCODE_WAITING, "blocked"),
@@ -653,6 +705,31 @@ STATE_CASES = (
     ("done pane quoting key hints", QUOTED_KEY_HINTS, "done"),
     ("done pane quoting a spinner", QUOTED_SPINNER, "done"),
     ("user typed '1. do this'", TYPED_NUMBERED_LINE, "done"),
+    ("user typed a draft two rows long", TYPED_TWO_ROWS, "done"),
+    ("done pane quoting new trust dialog", QUOTED_TRUST_DIALOG, "done"),
+    ("done pane quoting theme picker", QUOTED_THEME_PICKER, "done"),
+    ("done pane quoting lower key hints", QUOTED_LOWER_KEY_HINTS, "done"),
+    ("opencode limited, quoting a ❯ list", OPENCODE_LIMITED_QUOTING_MENU,
+     "limited"),
+    ("opencode retrying, quoting a ❯ list", OPENCODE_RETRYING_QUOTING_MENU,
+     "running"),
+)
+
+# Which of the two ways of knowing a claude dialog sees each pane: its
+# key-hint row (or a numbered option list) within DIALOG_LINES, and its
+# option list by shape within TAIL_LINES. A dialog both see stays blocked
+# when either one is lost.
+SHAPE_CASES = (
+    ("old trust dialog", CLAUDE_WAITING_TRUST, True, True),
+    ("new trust dialog", CLAUDE_TRUST_FOLDER, True, True),
+    ("new trust dialog, in a repo", CLAUDE_TRUST_REPO, True, True),
+    ("new trust dialog, narrow", CLAUDE_TRUST_NARROW, True, True),
+    ("first-run theme picker", CLAUDE_THEME_PICKER, False, True),
+    ("edit dialog", CLAUDE_WAITING_EDIT, True, True),
+    ("idle prompt", CLAUDE_IDLE, False, False),
+    ("draft two rows long", TYPED_TWO_ROWS, False, False),
+    ("quoted new trust dialog", QUOTED_TRUST_DIALOG, False, False),
+    ("quoted theme picker", QUOTED_THEME_PICKER, False, False),
 )
 
 CONTEXT_CASES = (
@@ -929,6 +1006,18 @@ MESSAGE_CASES = (
     # you have to answer.
     ("blocked shows claude's question", "blocked", CLAUDE_ASKING_PREVIEW,
      "How should the step registry get populated?"),
+    # The question runs on into an aside on its row, and wraps on a narrow
+    # pane.
+    ("blocked shows the trust question", "blocked", CLAUDE_TRUST_FOLDER,
+     TRUST_QUESTION),
+    ("blocked shows it in a repo", "blocked", CLAUDE_TRUST_REPO,
+     TRUST_QUESTION),
+    ("blocked shows it wrapped", "blocked", CLAUDE_TRUST_NARROW,
+     TRUST_QUESTION),
+    # It asks no question: what it is about is the paragraph above.
+    ("blocked shows the theme picker's title", "blocked",
+     CLAUDE_THEME_PICKER,
+     "Choose the text style that looks best with your terminal"),
     ("blocked shows opencode's action", "blocked", OPENCODE_WAITING,
      "Edit note.txt"),
     # The title, not the option the arrow is on.
@@ -1451,6 +1540,15 @@ def main() -> int:
         print(f"{'ok  ' if ok else 'FAIL'}  state    {name:36} "
               f"want={want:8} got={got}")
 
+    for name, sample, want_hint, want_menu in SHAPE_CASES:
+        body, _ = mod.split_tray(mod.visible_lines(sample))
+        hint = mod.waiting_dialog(body[-mod.DIALOG_LINES:])
+        menu = mod.claude_menu(body[-mod.TAIL_LINES:]) is not None
+        ok = (hint, menu) == (want_hint, want_menu)
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'}  shape    {name:36} "
+              f"want={(want_hint, want_menu)} got={(hint, menu)}")
+
     for name, sample, want in CONTEXT_CASES:
         got = mod.parse_context(mod.visible_lines(sample))
         ok = got == want
@@ -1784,7 +1882,7 @@ def main() -> int:
     print(f"{'ok  ' if ok else 'FAIL'}  pane     {'the status bar leaves it out':36} "
           f"{'ok' if ok else f'want={shown} got={status_bar!r}'}")
 
-    total = (len(STATE_CASES) + len(CONTEXT_CASES) + len(DRAFT_CASES) + len(STYLED_DRAFT_CASES)
+    total = (len(STATE_CASES) + len(SHAPE_CASES) + len(CONTEXT_CASES) + len(DRAFT_CASES) + len(STYLED_DRAFT_CASES)
              + len(STYLED_CODEX_CASES)
              + len(AGE_CASES)
              + len(BLOCK_CASES) + len(COLOR_CASES) + len(DURATION_CASES)
