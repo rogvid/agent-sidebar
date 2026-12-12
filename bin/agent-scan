@@ -222,10 +222,19 @@ ASK_RE = re.compile(
     re.IGNORECASE,
 )
 # The key-hint row claude closes every dialog with: `Esc to cancel · Tab to
-# amend`, `Enter to select · ↑/↓ to navigate · … · Esc to cancel`. It is
-# the one marker that stays at the bottom however tall the dialog grows -
-# a question's preview pane pushes its option list out of DIALOG_LINES.
-HINT_RE = re.compile(r"^\s{0,2}(?:[^·\s][^·]*·\s+)*Esc to cancel\b")
+# amend`, `Enter to select · ↑/↓ to navigate · … · Esc to cancel`, and in
+# lower case, as 2.1.341 and 2.1.346 draw it under the trust dialog,
+# `enter to confirm · esc to cancel`. It is the one marker that stays at
+# the bottom however tall the dialog grows - a question's preview pane
+# pushes its option list out of DIALOG_LINES.
+HINT_RE = re.compile(
+    r"^\s{0,2}(?:[^·\s][^·]*·\s+)*Esc to cancel\b", re.IGNORECASE
+)
+# The cursor row of any claude option list, numbered or not: `❯ 1. Yes`,
+# `❯ No, exit` in the trust dialog, `❯ ✔ Dark mode` in the first-run theme
+# picker, where ✔ marks the theme in use. The match ends where the
+# option's label starts, which is the column its sibling options start at.
+MENU_CURSOR_RE = re.compile(r"^\s*(?:[│┃|]\s*)?❯\s+(?:✔\s+)?(?=\S)")
 # opencode's approval dialog: a `△ Permission required` header and a button
 # row `┃   Allow once   Allow always   Reject`.
 BUTTONS_RE = re.compile(r"Allow once\s{2,}Allow always\s{2,}Reject")
@@ -702,6 +711,55 @@ def waiting_dialog(dialog: list[str]) -> bool:
     return not any(INPUT_BAR_RE.search(line) for line in below)
 
 
+def indent(line: str) -> int:
+    """The column a row's text starts at, a box's left edge not counted."""
+    unboxed = re.sub(r"^(\s*)[│┃|]", r"\1 ", line)
+    return len(unboxed) - len(unboxed.lstrip())
+
+
+def claude_menu(lines: list[str]) -> int | None:
+    """The cursor row of the claude option list that owns the bottom of the
+    pane, if one does.
+
+    A dialog is known by its shape rather than by its wording, which claude
+    changes from one release to the next: a `❯` cursor row with at least
+    one sibling option beside it, starting at the column the cursor row's
+    label starts at, and nothing of the input box under it - no rule, no
+    input bar. That is how the trust dialog (`❯ No, exit` over `Yes, I
+    trust this folder`) and the first-run theme picker, which has no
+    key-hint row at all, read as dialogs. The prompt box's own `❯` row has
+    the box's bottom rule under it, and so does any option list a
+    transcript quotes. Only the lowest cursor row is looked at: anything
+    above it is further from the bottom still.
+    """
+    cursor = next((i for i in range(len(lines) - 1, -1, -1)
+                   if MENU_CURSOR_RE.match(lines[i])), None)
+    if cursor is None:
+        return None
+    below = lines[cursor + 1:]
+    if any(BORDER_RE.match(line) or INPUT_BAR_RE.search(line)
+           for line in below):
+        return None
+    marker = lines[cursor].index("❯")
+    label = MENU_CURSOR_RE.match(lines[cursor]).end()
+
+    def options(rows: list[str]) -> int:
+        """Sibling options among ROWS, walked away from the cursor row up
+        to the first blank one: a row a level deeper, such as an option's
+        description, is passed over."""
+        count = 0
+        for row in rows:
+            if not row.strip():
+                break
+            if marker < indent(row) <= label:
+                count += 1
+        return count
+
+    siblings = (options(list(reversed(lines[:cursor])))
+                + options(below))
+    return cursor if siblings else None
+
+
 def cells(text: str) -> int:
     """How many terminal columns TEXT takes up."""
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1
@@ -896,21 +954,60 @@ def running_message(region: list[str]) -> str:
 def claude_question(lines: list[str]) -> str | None:
     """The question above a live claude option list, if it asks one.
 
-    Only read when claude's key-hint row closes the pane, so a dialog quoted
-    further up the transcript cannot answer for an opencode dialog below.
-    The walk stops at a rule: above it is the transcript, not the dialog.
+    Only read when the option list owns the bottom of the pane, or claude's
+    key-hint row closes it, so a dialog quoted further up the transcript
+    cannot answer for an opencode dialog below. The walk stops at a rule:
+    above it is the transcript, not the dialog. The question is the row's
+    text up to its `?`, which in the trust dialog runs on into an aside,
+    with the rows before it that it wraps from on a narrow pane.
     """
-    if not lines or not HINT_RE.match(lines[-1]):
+    start = max(len(lines) - TAIL_LINES, 0)
+    cursor = claude_menu(lines[start:])
+    if cursor is not None:
+        cursor += start
+    elif lines and HINT_RE.match(lines[-1]):
+        choices = [i for i, line in enumerate(lines) if CHOICE_RE.match(line)]
+        if not choices:
+            return None
+        cursor = choices[-1]
+    else:
         return None
-    choices = [i for i, line in enumerate(lines) if CHOICE_RE.match(line)]
-    if not choices:
-        return None
-    for line in reversed(lines[:choices[-1]]):
-        if BORDER_RE.match(line):
+    for i in range(cursor - 1, -1, -1):
+        if BORDER_RE.match(lines[i]):
             break
-        if line.rstrip().endswith("?"):
-            return clean(line)
+        if "?" not in lines[i]:
+            continue
+        question = lines[i][:lines[i].rindex("?") + 1].strip()
+        # A row that opens in lower case continues the one above it.
+        while (i > 0 and question[:1].islower() and lines[i - 1].strip()
+               and not BORDER_RE.match(lines[i - 1])):
+            i -= 1
+            question = f"{lines[i].strip()} {question}"
+        return clean(question)
     return None
+
+
+def claude_heading(lines: list[str]) -> str | None:
+    """What a live claude option list that asks no question is about: the
+    first row of the paragraph above it, such as the theme picker's `Choose
+    the text style that looks best with your terminal`."""
+    start = max(len(lines) - TAIL_LINES, 0)
+    cursor = claude_menu(lines[start:])
+    if cursor is None:
+        return None
+    rows = lines[:start + cursor]
+    # Up past the options to the blank row above them, then to the
+    # paragraph above that, and to its own first row.
+    i = len(rows) - 1
+    while i >= 0 and rows[i].strip():
+        i -= 1
+    while i >= 0 and not rows[i].strip():
+        i -= 1
+    if i < 0 or BORDER_RE.match(rows[i]):
+        return None
+    while i > 0 and rows[i - 1].strip() and not BORDER_RE.match(rows[i - 1]):
+        i -= 1
+    return clean(rows[i])
 
 
 def pi_question(lines: list[str]) -> str | None:
@@ -967,7 +1064,7 @@ def dialog_message(lines: list[str]) -> str:
     for line in dialog:
         if HINT_RE.match(line):
             return clean(line)
-    return "-"
+    return claude_heading(lines) or "-"
 
 
 def delegate_activity(tray: list[str]) -> str:
@@ -1125,8 +1222,12 @@ def messages(state: str, lines: list[str]) -> tuple[str, str]:
 def classify(lines: list[str]) -> str:
     body, _ = split_tray(lines)
     # Blocking on the user wins over everything else: it is the state that
-    # needs a human, and a dialog hides the spinner anyway.
-    if waiting_dialog(body[-DIALOG_LINES:]):
+    # needs a human, and a dialog hides the spinner anyway. An option list
+    # is looked for further up than the other markers: the theme picker
+    # draws a preview under its own, and nothing of the input box under it
+    # is what keeps a quoted one out.
+    if (waiting_dialog(body[-DIALOG_LINES:])
+            or claude_menu(body[-TAIL_LINES:]) is not None):
         return "blocked"
 
     tail = body[-TAIL_LINES:]
