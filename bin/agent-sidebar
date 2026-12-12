@@ -45,7 +45,11 @@ start them again - each one's tmux session, folder, account, command line
 and conversation - to $XDG_STATE_HOME/agent-sidebar/saves.json, and keeps
 the last three saves, ten minutes or more apart. After a crash, `R` lists
 them: pick one and every agent in it that is not running is started again
-where it was, claude in the conversation it was in.
+where it was, claude in the conversation it was in. An agent that ran in a
+sandbox is started again only by the launcher that started it, as the
+launcher recorded it (see agent-scan), and not at all when there is no
+such record; a saved account folder that is none of the harness's
+accounts is refused (see agent-sidebar-tmux resume).
 
 Settings, and a `hide` list of tmux sessions whose agents it leaves out,
 are in ${XDG_CONFIG_HOME:-~/.config}/agent-sidebar/config.toml (see
@@ -743,9 +747,14 @@ def saves_path(state: Path) -> Path:
 
 def saved_agents(rows: list[Row]) -> list[Row]:
     """What it takes to start each agent again, in an order that does not
-    depend on agent-scan's: a save is rewritten only when this changes."""
-    agents = [
-        {
+    depend on agent-scan's: a save is rewritten only when this changes.
+
+    An agent agent-scan found inside a sandbox is saved with what started
+    it - the launcher's record, which agent-scan leaves empty when it has
+    none to trust - and nothing it said of itself."""
+    agents = []
+    for row in rows:
+        agent = {
             # tmux allows no colon in a session's name.
             "session": row["target"].split(":", 1)[0],
             "cwd": row.get("cwd") or "",
@@ -756,8 +765,15 @@ def saved_agents(rows: list[Row]) -> list[Row]:
             "argv": list(row.get("argv") or ()),
             "session_id": row.get("session_id") or "",
         }
-        for row in rows
-    ]
+        sandbox = row.get("sandbox")
+        if sandbox is not None:
+            sandbox = sandbox if isinstance(sandbox, dict) else {}
+            agent |= {"account": "", "argv": [], "session_id": "", "sandbox": {
+                "id": sandbox.get("id") or "",
+                "argv": list(sandbox.get("argv") or ()),
+                "cwd": sandbox.get("cwd") or "",
+            }}
+        agents.append(agent)
     return sorted(agents, key=lambda a: (a["session"], a["cwd"],
                                          a["session_id"], a["argv"]))
 
@@ -912,6 +928,21 @@ def resume_command(agent: Row, kinds: dict[str, str] | None) -> str:
         argv = (resume_argv(argv, session_id, kinds) if kinds
                 else [argv[0], "--resume", session_id])
     return shlex.join(argv)
+
+
+def sandbox_launch(sandbox: object) -> tuple[str, str] | None:
+    """Where and how to start a sandboxed agent again: its launcher's
+    folder and command line, as recorded. None when there is no launcher
+    on record, and so nothing that may start it: its own command line, run
+    outside the sandbox, would run with your home and login."""
+    if not isinstance(sandbox, dict):
+        return None
+    argv, cwd = sandbox.get("argv"), sandbox.get("cwd")
+    if (not isinstance(argv, list) or not argv
+            or not all(isinstance(word, str) for word in argv)
+            or not isinstance(cwd, str) or not os.path.isabs(cwd)):
+        return None
+    return cwd, shlex.join(argv)
 
 
 def save_title(save: Row, now: float) -> str:
@@ -1261,11 +1292,17 @@ async def pull_requests(cwd: str) -> PullRequests | None:
     return prs
 
 
-async def run(*command: str) -> None:
+async def run(*command: str, why: bool = False) -> tuple[int, str]:
+    """A command's exit status, and with WHY the last line it put on
+    stderr. Only with WHY is stderr read: reading it waits for everything
+    the command left running in the background too."""
     proc = await asyncio.create_subprocess_exec(
-        *command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        *command, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE if why else subprocess.DEVNULL,
     )
-    await proc.wait()
+    _, err = await proc.communicate()
+    said = (err or b"").decode(errors="replace").strip().splitlines()
+    return proc.returncode or 0, said[-1] if said else ""
 
 
 async def program_help(program: str) -> str:
@@ -1684,7 +1721,7 @@ class AgentSidebar(App[None]):
         self,
         scan: Callable[[], Awaitable[list[Row] | None]] = scan,
         panes_here: Callable[[], Awaitable[set[str]]] = panes_here,
-        run: Callable[..., Awaitable[None]] = run,
+        run: Callable[..., Awaitable[tuple[int, str]]] = run,
         pull_requests: Callable[[str], Awaitable[PullRequests | None]] = (
             pull_requests
         ),
@@ -2235,26 +2272,51 @@ class AgentSidebar(App[None]):
         """Start saved agents again, one after another: two for one
         session would otherwise both find it missing and both make it."""
         tables: dict[str, dict[str, str]] = {}
-        started = gone = 0
+        started = gone = unlaunched = 0
+        refused: list[str] = []
         for agent in agents:
-            if not os.path.isdir(agent.get("cwd") or ""):
+            if "sandbox" in agent:
+                # Only ever by its launcher, never by anything it said of
+                # itself: the account and command line inside are the
+                # sandbox's.
+                launch = sandbox_launch(agent["sandbox"])
+                if launch is None:
+                    unlaunched += 1
+                    continue
+                cwd, command = launch
+                account = ""
+            else:
+                cwd, account = agent.get("cwd") or "", agent.get("account") or ""
+                command = None
+            if not os.path.isdir(cwd):
                 gone += 1
                 continue
-            kinds = None
-            if agent.get("harness") == "claude" and agent.get("argv"):
-                program = agent["argv"][0]
-                if program not in tables:
-                    tables[program] = option_kinds(await self._help(program))
-                kinds = tables[program]
-            await self._run(
-                GLUE, "resume", agent["session"], agent["cwd"],
-                agent["harness"], agent.get("account") or "",
-                resume_command(agent, kinds),
+            if command is None:
+                kinds = None
+                if agent.get("harness") == "claude" and agent.get("argv"):
+                    program = agent["argv"][0]
+                    if program not in tables:
+                        tables[program] = option_kinds(
+                            await self._help(program))
+                    kinds = tables[program]
+                command = resume_command(agent, kinds)
+            status, why = await self._run(
+                GLUE, "resume", agent["session"], cwd, agent["harness"],
+                account, command, why=True,
             )
+            if status:
+                refused.append(why.removeprefix(f"{GLUE}: ")
+                               or f"{GLUE} resume failed")
+                continue
             started += 1
         said = f"started {started} agent{'s' if started != 1 else ''}"
         if gone:
             said += f", {gone} whose folder is gone left out"
+        if unlaunched:
+            said += (f", {unlaunched} that ran in a sandbox with no launcher"
+                     " on record left out")
+        if refused:
+            said += f", {len(refused)} refused: {refused[-1]}"
         self.say(said)
         self._wake.set()
 

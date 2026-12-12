@@ -58,6 +58,18 @@ tokens, else ok, or unknown), and `message_full`: the whole of what the pane las
 agent-scan can read), and `started`: when its harness process started, in
 Unix seconds.
 
+--json also says what it takes to start each agent again: `argv`, the
+harness's command line, `account`, the folder of the account it runs on,
+and `session_id`, the conversation it is in. A harness running inside a
+sandbox - Hugin's launcher gave it HUGIN_SANDBOX, or its mount or user
+namespace is not agent-scan's - has none of those: what it says of itself
+is the sandbox's view, and started outside the sandbox it would run with
+your home and login. Its `sandbox` says instead what started it: the
+launcher's command line and folder, as the launcher recorded them in
+~/.local/state/hugin-sandbox/<id>/launch.json, out of the sandbox's reach;
+an empty command line when there is no such record to trust, and nothing
+may start it again. `sandbox` is null for an agent in no sandbox.
+
 --tmux prints one coloured count per state in tmux's own style syntax, for
 the status bar, and nothing at all when no agent is running.
 
@@ -76,6 +88,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -114,6 +127,16 @@ ACCOUNT_VARIABLE = {
     "codex": "CODEX_HOME",
     "pi": "PI_CODING_AGENT_DIR",
 }
+
+# Hugin's sandbox launcher (hugin/scripts/sandbox/launch) gives the harness
+# HUGIN_SANDBOX=<id>, and keeps its own command line, where nothing inside
+# the sandbox can read or write it, in LAUNCH_RECORDS/<id>/launch.json. The
+# variable only points: anything in a sandbox can set it on what it starts,
+# so a command is only ever taken from the record.
+SANDBOX_VARIABLE = "HUGIN_SANDBOX"
+SANDBOX_ID_RE = re.compile(r"[0-9a-f]{1,64}")
+LAUNCH_RECORDS = Path(".local", "state", "hugin-sandbox")
+LAUNCH_RECORD_MAX = 1 << 16
 
 RESET = "\033[0m"
 BLUE, YELLOW, GREEN, RED, MAGENTA, CYAN = (
@@ -571,6 +594,86 @@ def harness_account(harness: Agent) -> str:
         return psutil.Process(harness.pid).environ().get(variable, "")
     except psutil.Error:
         return ""
+
+
+@dataclass(frozen=True)
+class Sandbox:
+    """What started a harness that runs inside a sandbox: the sandbox's id,
+    and the launcher's command line and folder; "", () and "" when there is
+    no record of them to trust."""
+    id: str = ""
+    argv: tuple[str, ...] = ()
+    cwd: str = ""
+
+
+def namespaces_differ(pid: int) -> bool:
+    """Whether the process lives in a mount or user namespace other than
+    agent-scan's: a sandbox, a container. One whose namespaces cannot be
+    read counts as walled off; with no namespaces to read (not Linux),
+    nothing is."""
+    if not os.path.isdir("/proc/self/ns"):
+        return False
+    for kind in ("mnt", "user"):
+        try:
+            if (os.readlink(f"/proc/{pid}/ns/{kind}")
+                    != os.readlink(f"/proc/self/ns/{kind}")):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def owned(info: os.stat_result, kind: int) -> bool:
+    """Of that kind, ours, and writable by nobody else."""
+    return (stat.S_IFMT(info.st_mode) == kind and info.st_uid == os.getuid()
+            and not info.st_mode & 0o022)
+
+
+def launch_record(sandbox_id: str) -> tuple[tuple[str, ...], str] | None:
+    """The command line and folder the launcher of sandbox SANDBOX_ID
+    recorded, or None when there is no record or it could be anyone's: it
+    and its folder must be ours and writable by nobody else, and it no
+    link."""
+    records = Path.home() / LAUNCH_RECORDS
+    folder = records / sandbox_id
+    try:
+        if (os.lstat(records).st_uid != os.getuid()
+                or not owned(os.lstat(folder), stat.S_IFDIR)):
+            return None
+        fd = os.open(folder / "launch.json",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            if not owned(os.fstat(f.fileno()), stat.S_IFREG):
+                return None
+            data = f.read(LAUNCH_RECORD_MAX + 1)
+        record = json.loads(data)
+    except (OSError, ValueError):
+        return None
+    if len(data) > LAUNCH_RECORD_MAX or not isinstance(record, dict):
+        return None
+    argv, cwd = record.get("argv"), record.get("cwd")
+    if (not isinstance(argv, list) or not argv or not argv[0]
+            or not all(isinstance(word, str) and "\0" not in word
+                       for word in argv)
+            or not isinstance(cwd, str) or not os.path.isabs(cwd)
+            or "\0" in cwd):
+        return None
+    return tuple(argv), cwd
+
+
+def harness_sandbox(harness: Agent) -> Sandbox | None:
+    """What started the harness, when it runs inside a sandbox; None when
+    it runs where agent-scan does."""
+    try:
+        marker = psutil.Process(harness.pid).environ().get(SANDBOX_VARIABLE)
+    except psutil.Error:
+        marker = None
+    if marker is None and not namespaces_differ(harness.pid):
+        return None
+    if marker is None or not SANDBOX_ID_RE.fullmatch(marker):
+        return Sandbox()
+    record = launch_record(marker)
+    return Sandbox(marker, *record) if record else Sandbox(marker)
 
 
 def harness_session(harness: Agent, account: str) -> str:
@@ -1549,9 +1652,14 @@ class Row:
     hidden: bool = False
     # What it takes to start the agent again where it left off: the
     # harness's command line, and the id of the conversation it is in ("" when
-    # the harness does not say; see harness_session).
+    # the harness does not say; see harness_session). Both empty, and the
+    # account too, for a harness inside a sandbox: what it says of itself
+    # is the sandbox's view.
     argv: tuple[str, ...] = ()
     session_id: str = ""
+    # For a harness inside a sandbox, what started it (see harness_sandbox);
+    # None for one in no sandbox.
+    sandbox: Sandbox | None = None
     # Unsent text in the input box, "" when it is empty or the harness's
     # box is not one agent-scan can read.
     draft: str = ""
@@ -1627,7 +1735,8 @@ def collect_rows(hide: Sequence[str] = (), brief: bool = False) -> list[Row]:
             if pane.cwd not in tree_changes:
                 tree_changes[pane.cwd] = git_changes(pane.cwd) or "-"
             changes = tree_changes[pane.cwd]
-        account = harness_account(harness_agent)
+        sandbox = harness_sandbox(harness_agent)
+        account = "" if sandbox is not None else harness_account(harness_agent)
         message, message_full = messages(state, lines)
         rows.append(Row(
             state=state,
@@ -1652,8 +1761,10 @@ def collect_rows(hide: Sequence[str] = (), brief: bool = False) -> list[Row]:
             changes=changes,
             account=account,
             hidden=config.hidden(pane.session, hide),
-            argv=tuple(info[harness_agent.pid][1]),
-            session_id=harness_session(harness_agent, account),
+            argv=() if sandbox is not None else tuple(info[harness_agent.pid][1]),
+            session_id=("" if sandbox is not None
+                        else harness_session(harness_agent, account)),
+            sandbox=sandbox,
             draft=styled_draft(pane.pane_id, lines),
             started=harness_agent.started_at,
         ))

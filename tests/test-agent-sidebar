@@ -125,8 +125,9 @@ class Fake:
     async def panes_here(self):
         return self.here
 
-    async def run(self, *command):
+    async def run(self, *command, why=False):
         self.ran.append(command)
+        return 0, ""
 
     async def pull_requests(self, cwd):
         self.pr_lookups.append(cwd)
@@ -1025,6 +1026,29 @@ def save_cases(mod) -> list[tuple[str, bool, str]]:
     check("in the same order whatever order the scan had",
           mod.saved_agents(rows[::-1]) == saved, mod.saved_agents(rows[::-1]))
 
+    # A harness agent-scan found inside a sandbox: what started it is the
+    # launcher, when agent-scan found the launcher's record, else nothing.
+    launch = {"id": "5ab0c0de", "argv": ["/h/launch", "--", "claude", "a b"],
+              "cwd": "/w"}
+    boxed = row("koyr", "%3", target="boxed:1.0", argv=[], harness="claude",
+                sandbox=launch)
+    saved = mod.saved_agents([boxed, boxed | {"sandbox": {"id": "", "argv": [],
+                                                          "cwd": ""}}])
+    check("a sandboxed agent is saved with its launcher, or none",
+          [a.get("sandbox") for a in saved]
+          == [launch, {"id": "", "argv": [], "cwd": ""}]
+          and all(a["argv"] == [] and a["account"] == "" for a in saved),
+          saved)
+    check("a sandbox's launcher is started as it was recorded, where it ran",
+          mod.sandbox_launch(launch) == ("/w", "/h/launch -- claude 'a b'"),
+          mod.sandbox_launch(launch))
+    unknown = [launch | {"argv": []}, launch | {"cwd": "w"},
+               launch | {"argv": ["/h/launch", 3]}, launch | {"argv": "x"},
+               None, "x"]
+    check("and one with no launcher on record is not started at all",
+          [mod.sandbox_launch(s) for s in unknown] == [None] * len(unknown),
+          [mod.sandbox_launch(s) for s in unknown])
+
     a, b, c, d = ([agent("s", "/x", name)] for name in "ABCD")
     spacing = mod.SAVE_SPACING
     first = mod.with_save([], a, 1000.0)
@@ -1209,6 +1233,199 @@ async def restore_cases(mod) -> list[tuple[str, bool, str]]:
         check("esc leaves the saves alone",
               not isinstance(app.screen, mod.Restore)
               and len(resumed()) == 1, resumed())
+    return results
+
+
+async def sandbox_restore_cases(mod) -> list[tuple[str, bool, str]]:
+    """R restoring a save the real agent-scan made of real panes - a claude
+    in a bwrap sandbox whose launcher kept its record, one in a sandbox
+    with none, a plain claude and an account's claude - through the real
+    agent-sidebar-tmux, on a tmux server of the test's own. With them, the
+    save the 12 December restore ran: a sandboxed claude's own command
+    line, on the sandbox's CLAUDE_CONFIG_DIR."""
+    results: list[tuple[str, bool, str]] = []
+
+    def check(name: str, ok: bool, detail: object) -> None:
+        results.append((name, ok, "" if ok else f"got={detail!r}"))
+
+    root = Path(tempfile.mkdtemp())
+    home, bin_dir = root / "home", root / "bin"
+    for folder in ("work", "unrecorded", "plain", "acct", "state", "config"):
+        (root / folder).mkdir()
+    bin_dir.mkdir()
+    # Stand-ins that note where, on which account and with what they were
+    # started - in a sandbox, where all is read-only, they cannot - and
+    # outlive the scan. A bare sleep, not timeout's: timeout takes a process
+    # group of its own, which the hangup that ends a pane never reaches.
+    for name, log in (("claude", "ran"), ("launch", "launched")):
+        stand_in = bin_dir / name
+        stand_in.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s|%s|%s\\n' \"$PWD\" \"${{CLAUDE_CONFIG_DIR-unset}}\" "
+            f"\"$*\" 2>/dev/null >>{root / log} || true\n"
+            "sleep 3600\n")
+        stand_in.chmod(0o755)
+    sandbox_id = "5ab0c0de"
+    launch = [str(bin_dir / "launch"), "--worktree", str(root / "work"),
+              "--", "claude", "Read BRIEF.md"]
+    record = home / ".local" / "state" / "hugin-sandbox" / sandbox_id
+    record.mkdir(parents=True, mode=0o700)
+    (record / "launch.json").write_text(
+        json.dumps({"argv": launch, "cwd": str(root / "work")}))
+    (record / "launch.json").chmod(0o600)
+    (home / ".claude-work").mkdir()
+    (home / ".claude-work" / ".claude.json").write_text("{}")
+    inner = ["--model", "opus", "You run inside Hugin's bwrap sandbox"]
+
+    def bwrap(marker: str | None, cwd: str) -> list[str]:
+        return ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv",
+                "--setenv", "PATH", "/usr/bin:/bin",
+                "--setenv", "HOME", str(home),
+                "--setenv", "CLAUDE_CONFIG_DIR", str(home / ".claude"),
+                *(["--setenv", "HUGIN_SANDBOX", marker] if marker else []),
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--chdir", cwd, "--", str(bin_dir / "claude"), *inner]
+
+    socket = f"agent-sidebar-sandbox-{os.getpid()}"
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("TMUX", "TMUX_PANE", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+                        "PI_CODING_AGENT_DIR", "HUGIN_SANDBOX")} | {
+        "PATH": f"{bin_dir}:{SCRIPT.parent}:{os.environ['PATH']}",
+        "HOME": str(home), "SHELL": "/bin/sh",
+        "XDG_CONFIG_HOME": str(root / "config"),
+        "XDG_STATE_HOME": str(root / "state"),
+        # agent-sidebar-config is a uv script: under the throwaway HOME uv
+        # would otherwise download a Python first.
+        "UV_CACHE_DIR": subprocess.run(["uv", "cache", "dir"], text=True,
+                                       capture_output=True).stdout.strip(),
+        "UV_PYTHON_INSTALL_DIR": subprocess.run(
+            ["uv", "python", "dir"], text=True,
+            capture_output=True).stdout.strip(),
+    }
+
+    def t(*args: str) -> str:
+        return subprocess.run(["tmux", "-L", socket, "-f", "/dev/null", *args],
+                              env=env, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def sessions() -> list[str]:
+        return subprocess.run(
+            ["tmux", "-L", socket, "list-sessions", "-F", "#{session_name}"],
+            env=env, capture_output=True, text=True).stdout.split()
+
+    def lines(name: str) -> list[str]:
+        path = root / name
+        return path.read_text().splitlines() if path.exists() else []
+
+    saved_environ = dict(os.environ)
+    try:
+        # A session that outlives the crash, so the server does too.
+        t("new-session", "-d", "-s", "keep", "-c", str(root))
+        for session, cwd, command in (
+            ("sandboxed", "work", bwrap(sandbox_id, str(root / "work"))),
+            ("unrecorded", "unrecorded", bwrap(None, str(root / "unrecorded"))),
+            ("plain", "plain", ["claude", *inner[:2], "hi"]),
+            ("work", "acct", [f"CLAUDE_CONFIG_DIR={home / '.claude-work'} "
+                              f"claude {' '.join(inner[:2])} hi"]),
+        ):
+            t("new-session", "-d", "-s", session, "-c", str(root / cwd),
+              *command)
+        socket_path = t("display-message", "-p", "#{socket_path}")
+        env["TMUX"] = f"{socket_path},0,0"
+        rows: list = []
+        deadline = time.time() + 15
+        while len(rows) < 4 and time.time() < deadline:
+            await asyncio.sleep(0.2)
+            rows = json.loads(subprocess.run(
+                [str(SCRIPT.with_name("agent-scan")), "--json"], env=env,
+                check=True, capture_output=True, text=True).stdout)
+        check("agent-scan finds all four agents", len(rows) == 4,
+              [r["target"] for r in rows])
+        agents = mod.saved_agents(rows) + [{
+            "session": "legacy", "cwd": str(root / "work"), "project": "work",
+            "branch": "main", "harness": "claude",
+            "account": str(home / ".claude"),
+            "argv": ["/bin/sh", str(bin_dir / "claude"), *inner],
+            "session_id": "",
+        }]
+
+        # The crash: every agent gone, the save still there.
+        for session in sessions():
+            if session != "keep":
+                t("kill-session", "-t", f"={session}")
+        (root / "ran").unlink(missing_ok=True)
+        state = root / "state" / "agent-sidebar" / "state.json"
+        mod.write_saves(mod.saves_path(state), [
+            {"since": time.time(), "saved_at": time.time(), "agents": agents}])
+
+        os.environ.clear()
+        os.environ.update(env)
+        fake = Fake([], set())
+        helps: list[str] = []
+        said: list[str] = []
+
+        async def run(*command: str, why: bool = False):
+            if command[:2] == ("tmux", "display-message"):
+                said.append(command[-1])
+                return 0, ""
+            return await mod.run(*command, why=why)
+
+        async def claude_help(program: str) -> str:
+            helps.append(program)
+            return CLAUDE_HELP
+
+        app = mod.AgentSidebar(
+            scan=fake.scan, panes_here=fake.panes_here, run=run,
+            pull_requests=fake.pull_requests, accounts=fake.list_accounts,
+            state=state, panes=fake.list_panes, help=claude_help)
+        async with app.run_test(size=(36, 30)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("R")
+            await pilot.pause(0.2)
+            await pilot.press("enter")
+            deadline = time.time() + 20
+            while not any("started" in line for line in said):
+                if time.time() > deadline:
+                    break
+                await pilot.pause(0.2)
+        deadline = time.time() + 10
+        while (len(lines("ran")) < 2 or not lines("launched")) \
+                and time.time() < deadline:
+            await asyncio.sleep(0.2)
+
+        check("the sandboxed agent is started by its launcher, where it ran",
+              lines("launched") == [
+                  f"{root / 'work'}|unset|{' '.join(launch[1:])}"],
+              lines("launched"))
+        ran = lines("ran")
+        check("no sandboxed agent's own command line runs outside it",
+              not any(inner[-1] in line for line in ran), ran)
+        check("nor anything on the sandbox's CLAUDE_CONFIG_DIR",
+              not any(f"|{home / '.claude'}|" in line for line in ran), ran)
+        check("a plain claude comes back as before, on the default account",
+              f"{root / 'plain'}|unset|--model opus hi" in ran, ran)
+        check("an account's claude comes back on its account",
+              f"{root / 'acct'}|{home / '.claude-work'}|--model opus hi" in ran,
+              ran)
+        check("no launcher is asked for claude's options",
+              str(bin_dir / "launch") not in helps, helps)
+        check("and R says what it started and why it left the rest out",
+              any("started 3 agents" in line
+                  and "1 that ran in a sandbox with no launcher on record"
+                  in line
+                  and f"{home / '.claude'} is not one of claude's accounts"
+                  in line for line in said), said)
+        check("nothing started for the sandbox with no record",
+              "unrecorded" not in sessions(), sessions())
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_environ)
+        # One session at a time: the server goes when its last one does.
+        for session in sessions():
+            subprocess.run(["tmux", "-L", socket, "kill-session", "-t",
+                            f"={session}"], env=env, capture_output=True)
+        (Path(env.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
+         / socket).unlink(missing_ok=True)
     return results
 
 
@@ -1912,6 +2129,8 @@ def main() -> int:
     for name, ok, detail in save_cases(mod):
         report("save", name, ok, detail)
     for name, ok, detail in asyncio.run(restore_cases(mod)):
+        report("restore", name, ok, detail)
+    for name, ok, detail in asyncio.run(sandbox_restore_cases(mod)):
         report("restore", name, ok, detail)
     for name, ok, detail in asyncio.run(help_cases(mod)):
         report("help", name, ok, detail)

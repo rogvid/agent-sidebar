@@ -90,7 +90,7 @@ The ones used most:
 | `g` / `p` | lazygit / the pull request, for the agent's branch |
 | `x` / `X` | Kill the agent / remove its worktree too |
 | `m` | Messages between agents |
-| `R` | After a crash, start the agents of a recent save again, where they were |
+| `R` | After a crash, start the agents of a recent save again, where they were; one that ran in a sandbox only by the launcher that started it |
 | `q` | Close |
 
 ## The tools

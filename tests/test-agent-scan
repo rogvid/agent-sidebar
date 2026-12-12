@@ -1424,6 +1424,177 @@ def scan_real_panes(root: Path) -> tuple[dict[str, dict | None], str]:
     return {name: rows.get(pane) for name, pane in panes.items()}, status_bar
 
 
+# Harnesses inside a real bwrap sandbox, seen from outside it. On 12
+# December 2026 a restore typed a sandboxed worker's own command line into
+# a plain shell, with the sandbox's CLAUDE_CONFIG_DIR, and it came back
+# with the user's own home and login. Hugin's launcher gives the harness
+# HUGIN_SANDBOX=<id> and keeps its own command line where the sandbox
+# cannot reach, in ~/.local/state/hugin-sandbox/<id>/launch.json: that
+# record is the one thing a sandboxed agent may be started again by.
+SANDBOX_ID = "5ab0c0de"
+SANDBOX_LAUNCH = ["/opt/hugin/scripts/sandbox/launch", "--worktree", "/w",
+                  "--", "claude", "--model", "opus", "Read BRIEF.md"]
+INNER_ARGS = ["--model", "opus", "You run inside Hugin's bwrap sandbox"]
+# (name, in bwrap, HUGIN_SANDBOX or None, what the row must say: a
+# sandbox's launcher, "" for one with none to trust, None for no sandbox).
+# The launch records are written by scan_sandboxed_panes: SANDBOX_ID's is
+# sound, "1111"'s is a link to it, "2222"'s is writable by anyone, and
+# "0bad0000" has none, as before the launcher wrote them.
+SANDBOX_CASES = (
+    ("bwrap with no marker", True, None, ""),
+    ("bwrap with its launch record", True, SANDBOX_ID, SANDBOX_ID),
+    ("bwrap whose sandbox kept no record", True, "0bad0000", ""),
+    ("bwrap naming a path, not an id", True, f"../{SANDBOX_ID}", ""),
+    ("bwrap whose record is a link", True, "1111", ""),
+    ("bwrap whose record anyone can write", True, "2222", ""),
+    ("the marker outside a namespace", False, SANDBOX_ID, SANDBOX_ID),
+    ("a plain claude", False, None, None),
+)
+# A claude started the way an account's alias starts it.
+ACCOUNT_WRAPPER = "an account wrapper's claude"
+
+
+def scan_sandboxed_panes(root: Path) -> dict[str, dict | None]:
+    """Run SANDBOX_CASES and ACCOUNT_WRAPPER in real panes of a tmux server
+    of the test's own, each in a session of its own; return each one's
+    agent-scan row."""
+    socket = f"agent-scan-sandbox-{os.getpid()}"
+    home = root / "home"
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    # Not HARNESS_STAND_IN: timeout takes a process group of its own, out
+    # of reach of the hangup that ends a pane, and outlives the test.
+    stand_in = bin_dir / "claude"
+    stand_in.write_text("#!/bin/bash\nsleep 3600\n")
+    stand_in.chmod(0o755)
+    # The launch records, out of every sandbox's reach.
+    records = home / ".local" / "state" / "hugin-sandbox"
+    for sandbox_id in (SANDBOX_ID, "1111", "2222", "0bad0000"):
+        (records / sandbox_id).mkdir(parents=True, mode=0o700)
+    records.chmod(0o700)
+    record = records / SANDBOX_ID / "launch.json"
+    record.write_text(json.dumps({"argv": SANDBOX_LAUNCH, "cwd": str(root)}))
+    record.chmod(0o600)
+    (records / "1111" / "launch.json").symlink_to(record)
+    loose = records / "2222" / "launch.json"
+    loose.write_text(record.read_text())
+    loose.chmod(0o666)
+    account = home / ".claude-work"
+    account.mkdir(parents=True)
+
+    env = os.environ | {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SHELL": "/bin/sh",
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(root / "config"),
+        "XDG_STATE_HOME": str(root / "state"),
+    }
+    for variable in ("TMUX", "TMUX_PANE", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+                     "PI_CODING_AGENT_DIR", "HUGIN_SANDBOX"):
+        env.pop(variable, None)
+
+    def tmux(*args: str) -> str:
+        return subprocess.run(
+            ["tmux", "-L", socket, "-f", "/dev/null", *args], env=env,
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def command(inside: bool, marker: str | None) -> list[str]:
+        if not inside:
+            return ["env", *([f"HUGIN_SANDBOX={marker}"] if marker else []),
+                    "claude", *INNER_ARGS]
+        # Its own namespaces for everything, the network included; the
+        # root, the home with it, only read-only.
+        return ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv",
+                "--setenv", "PATH", "/usr/bin:/bin",
+                "--setenv", "HOME", str(home),
+                "--setenv", "CLAUDE_CONFIG_DIR", str(home / ".claude"),
+                *(["--setenv", "HUGIN_SANDBOX", marker] if marker else []),
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--chdir", str(root), "--", str(stand_in), *INNER_ARGS]
+
+    panes: dict[str, str] = {}
+    try:
+        for index, (name, inside, marker, _want) in enumerate(SANDBOX_CASES):
+            panes[name] = tmux(
+                "new-session", "-d", "-P", "-F", "#{pane_id}",
+                "-s", f"case{index}", "-c", str(root), *command(inside, marker))
+        panes[ACCOUNT_WRAPPER] = tmux(
+            "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "wrapper",
+            "-c", str(root),
+            f"CLAUDE_CONFIG_DIR={account} claude {' '.join(INNER_ARGS[:2])}")
+        pids = {
+            pane_id: int(pid) for pane_id, pid in (
+                line.split() for line in tmux(
+                    "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}",
+                ).splitlines()
+            )
+        }
+
+        def running(pane_id: str) -> set[str]:
+            try:
+                top = psutil.Process(pids[pane_id])
+                return {p.name() for p in [top, *top.children(True)]}
+            except (KeyError, psutil.Error):
+                return set()
+
+        deadline = time.time() + 10
+        while not all({"claude", "sleep"} <= running(pane)
+                      for pane in panes.values()):
+            if time.time() > deadline:
+                raise RuntimeError("sandboxed panes never settled: " + ", ".join(
+                    f"{name}: {sorted(running(pane))}"
+                    for name, pane in panes.items()))
+            time.sleep(0.1)
+        socket_path = tmux("display-message", "-p", "#{socket_path}")
+        out = subprocess.run(
+            [str(SCRIPT), "--json"],
+            env=env | {"TMUX": f"{socket_path},0,0"},
+            check=True, capture_output=True, text=True,
+        ).stdout
+    finally:
+        # One session at a time: the server goes when its last one does.
+        for session in subprocess.run(
+            ["tmux", "-L", socket, "list-sessions", "-F", "#{session_name}"],
+            env=env, capture_output=True, text=True,
+        ).stdout.split():
+            subprocess.run(["tmux", "-L", socket, "kill-session", "-t",
+                            f"={session}"], env=env, capture_output=True)
+        (Path(env.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
+         / socket).unlink(missing_ok=True)
+    rows = {r["pane_id"]: r for r in json.loads(out)}
+    return {name: rows.get(pane) for name, pane in panes.items()}
+
+
+def sandbox_checks(scanned: dict[str, dict | None], root: Path,
+                   ) -> list[tuple[str, bool, object]]:
+    """(name, ok, what was got) for each of scan_sandboxed_panes' rows."""
+    checks: list[tuple[str, bool, object]] = []
+    for name, _inside, _marker, want in SANDBOX_CASES:
+        r = scanned[name] or {}
+        sandbox = r.get("sandbox")
+        if want is None:
+            ok = (sandbox is None and r.get("argv", [])[-3:] == INNER_ARGS
+                  and r.get("account") == "")
+        elif want:
+            ok = (sandbox == {"id": want, "argv": SANDBOX_LAUNCH,
+                              "cwd": str(root)}
+                  and r.get("argv") == [] and r.get("account") == ""
+                  and r.get("session_id") == "")
+        else:
+            ok = (isinstance(sandbox, dict) and sandbox.get("argv") == []
+                  and sandbox.get("cwd") == "" and r.get("argv") == []
+                  and r.get("account") == "" and r.get("session_id") == "")
+        checks.append((name, ok, (sandbox, r.get("argv"), r.get("account"))))
+    r = scanned[ACCOUNT_WRAPPER] or {}
+    checks.append((ACCOUNT_WRAPPER,
+                   r.get("sandbox") is None
+                   and r.get("account") == str(root / "home" / ".claude-work")
+                   and r.get("argv", [])[-2:] == INNER_ARGS[:2],
+                   (r.get("sandbox"), r.get("argv"), r.get("account"))))
+    return checks
+
+
 def git_calls(mod, brief: bool) -> tuple[list[str], list[str]]:
     """The trees collect_rows runs git_changes in, and every git call it
     makes, scanning three opencode panes in two trees whose screens do not
@@ -1849,6 +2020,13 @@ def main() -> int:
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'}  pane     {'claude says its conversation and command':36} "
           f"{'ok' if ok else f'got={got}'}")
+    with tempfile.TemporaryDirectory() as tmp:
+        sandboxed = sandbox_checks(scan_sandboxed_panes(Path(tmp)), Path(tmp))
+    for name, ok, got in sandboxed:
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'}  sandbox  {name:36} "
+              f"{'ok' if ok else f'got={got}'}")
+
     plain = scanned["tool run is not the role"]
     got = plain and plain["session_id"]
     ok = got == ""
@@ -1894,7 +2072,8 @@ def main() -> int:
              + len(FIT_CASES) + 1
              + len(TARGET_CASES) + 1 + 4 + len(CONTEXT_LEVEL_CASES) + len(ROT_LINE_CASES)
              + len(TMUX_CASES) + len(TMUX_HIDDEN_CASES) + 3
-             + len(PANE_CASES) + 10)
+             + len(PANE_CASES) + 10
+             + len(SANDBOX_CASES) + 1)
     print(f"\n{total - failures}/{total} passed")
     return 1 if failures else 0
 

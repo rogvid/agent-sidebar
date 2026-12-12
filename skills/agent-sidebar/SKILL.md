@@ -62,7 +62,8 @@ Each row (real output):
   "changes": "∅",
   "context_level": "ok",
   "account": "",
-  "hidden": false
+  "hidden": false,
+  "sandbox": null
 }
 ```
 
@@ -91,6 +92,9 @@ Fields:
 - Both read `(scrolled up, last words off screen)` when a claude pane is scrolled up: its latest words are below the fold, and `duration` is `-` for the same reason.
 - `flag` - `"▲"` when two agents share one working directory (danger - they overwrite each other), else `" "`.
 - `account` - the folder of the account the harness runs on (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PI_CODING_AGENT_DIR` of its process), `""` on its default one. Match it against `agent-sidebar-tmux accounts` for the name.
+- `sandbox` - `null` for a harness in no sandbox. For one inside a sandbox (it has `HUGIN_SANDBOX` from Hugin's launcher, or its mount or user namespace is not agent-scan's), what started it: `{"id", "argv", "cwd"}`, the launcher's command line and folder as the launcher recorded them in `~/.local/state/hugin-sandbox/<id>/launch.json`, `argv` empty when there is no record to trust.
+  Such a row's `account`, `argv` and `session_id` are empty: what the harness says of itself is the sandbox's view, and run outside the sandbox it would have the user's home and login.
+  The sidebar's restore starts it again only by its launcher, and not at all without one.
 - `hidden` - `true` when the pane's tmux session is in the config's `hide` list (see Configuration). The user does not see it in the sidebar or the status bar, but you can still find and message it.
 
 Rows arrive sorted as a queue - most urgent state first, freshest within each state.

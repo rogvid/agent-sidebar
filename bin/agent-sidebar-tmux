@@ -40,9 +40,10 @@
 #                            start COMMAND in DIR again, in a new window of
 #                            SESSION, or in a new SESSION when there is
 #                            none, on the account HARNESS keeps in FOLDER
-#                            ("" for its default); prints the new pane's id.
-#                            What the sidebar's restore runs for each agent
-#                            of a save.
+#                            ("" for its default; any other folder than
+#                            one of its accounts is refused); prints the
+#                            new pane's id. What the sidebar's restore runs
+#                            for each agent of a save.
 #   accounts                 list each harness's accounts besides its
 #                            default: harness, name and folder, tab
 #                            separated
@@ -769,11 +770,33 @@ spawn() {
     echo "${new}"
 }
 
+# HARNESS's account kept in FOLDER, however it is spelled, as `accounts`
+# lists it, in `account_folder`; fails when FOLDER is none of its accounts.
+known_account() {
+    local harness="$1" h f real
+    real="$(cd -- "$2" 2>/dev/null && pwd -P)" || return 1
+    while IFS=$'\t' read -r h _ f; do
+        if [[ "${h}" == "${harness}" ]] &&
+            [[ "$(cd -- "${f}" 2>/dev/null && pwd -P)" == "${real}" ]]; then
+            account_folder="${f}"
+            return 0
+        fi
+    done < <(accounts)
+    return 1
+}
+
 # Start a saved agent again. The command comes from the sidebar, which made
-# it from the agent's own command line.
+# it from the agent's own command line, or for an agent that ran in a
+# sandbox from the command line its launcher recorded.
+#
+# The folder is passed on only when it is one of the harness's accounts.
+# What a harness says of itself inside a sandbox is the sandbox's view: on
+# 12 December 2026 a sandboxed claude's CLAUDE_CONFIG_DIR, saved before
+# agent-scan knew sandboxes, brought it back outside with your own home
+# and login. A save from then still holds such folders.
 resume() {
     local session="$1" dir="$2" harness="$3" folder="$4" command="$5"
-    local variable pane
+    local variable pane account_folder
     local -a env=()
     if [[ ! -d "${dir}" ]]; then
         echo "agent-sidebar-tmux: ${dir} is gone" >&2
@@ -781,7 +804,11 @@ resume() {
     fi
     if variable="$(account_variable "${harness}")"; then
         if [[ -n "${folder}" ]]; then
-            env=(-e "${variable}=${folder}")
+            if ! known_account "${harness}" "${folder}"; then
+                echo "agent-sidebar-tmux: ${folder} is not one of ${harness}'s accounts (see: agent-sidebar-tmux accounts), started nothing" >&2
+                return 1
+            fi
+            env=(-e "${variable}=${account_folder}")
         else
             # A window in a session started on an account inherits it.
             command="env -u ${variable} ${command}"

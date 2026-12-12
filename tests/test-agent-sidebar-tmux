@@ -536,6 +536,30 @@ check "resume refuses a folder that is gone" not act resume gone \
     "${scratch}/nowhere" claude "" claude
 check "and starts no session for it" not t has-session -t "=gone"
 
+# A saved folder is passed on only when it is one of the harness's
+# accounts. On 12 December 2026 a sandboxed worker was restored on the
+# CLAUDE_CONFIG_DIR its sandbox had given it, which outside the sandbox is
+# the user's own folder under a name claude does not use for it.
+mkdir -p "${scratch}/refused" "${home}/.claude" \
+    "${home}/.local/state/hugin-sandbox/5ab0c0de/claude"
+for folder in "${home}/.claude" \
+    "${home}/.local/state/hugin-sandbox/5ab0c0de/claude" \
+    "${home}/.claude-work/projects" "${home}/.claude-empty" \
+    "${home}/.codex-alt" "${scratch}/nowhere"; do
+    check "resume refuses ${folder#"${scratch}/"}, no claude account" \
+        not act resume refused "${scratch}/refused" claude "${folder}" claude
+done
+check "and starts no session for any of them" not t has-session -t "=refused"
+check "nor runs their command" not exists "${scratch}/refused/claude-args"
+act resume refused "${scratch}/refused" claude "${home}/.claude" claude \
+    2>"${scratch}/resume-err" || true
+check "saying why, in one line" equals "cat ${scratch}/resume-err" \
+    "agent-sidebar-tmux: ${home}/.claude is not one of claude's accounts (see: agent-sidebar-tmux accounts), started nothing"
+act resume accepted "${scratch}/refused" claude "${home}/.claude-work/" \
+    claude >/dev/null
+check "an account spelled another way is still that account" equals \
+    "on_account ${scratch}/refused" "${home}/.claude-work"
+
 act open
 check "open picks from the projects channel" equals "cat ${scratch}/tv-args" projects
 
