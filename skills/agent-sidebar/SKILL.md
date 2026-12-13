@@ -78,7 +78,9 @@ Fields:
 - `project_dir` - the repo's folder, which tells apart two projects of one name; the `cwd` outside a repository.
 - `branch` - checked-out branch, `@<sha>` when detached, `no git` outside a repository.
 - `cwd` - the pane's working directory.
-- `state` - `blocked > interrupted > done > running > delegated > limited`. `blocked`/`interrupted`/`done` need you; `running`/`delegated` do not; `limited` is stopped by a usage limit until it resets (`message` says when).
+- `state` - `blocked > interrupted > done > waiting > running > delegated > limited`. `blocked`/`interrupted`/`done` need you; `waiting`/`running`/`delegated` do not; `limited` is stopped by a usage limit until it resets (`message` says when).
+  `done` is idle with nothing it started still running. `waiting` is idle while something it started still runs: background shells its footer counts, or checks in progress on its branch's open pull request, which agent-scan knows only while an agent-sidebar runs and looks up pull requests. It turns `done` when the run ends.
+- `waiting_on` - what a `waiting` row waits on: `2 shells`, `1 shell`, `CI`, or several joined by `, ` (`2 shells, CI`). `""` for a row in any other state.
 - `agent` and `harness` - both the harness name: `claude`, `codex`, `opencode` or `pi`.
 - `role` - only the harness's `--agent NAME` (lowercased), `""` when started without one. `opencode` without `--agent` reports `build`.
 - `changes` - `+A -D` lines from the pane's statusline `(+A,-D)`, else from `git diff` (staged + unstaged); `+N untracked` when only untracked files; `∅` when clean; `-` when unknown (not a git repo).

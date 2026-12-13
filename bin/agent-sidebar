@@ -18,6 +18,13 @@ Projects keep agent-scan's queue order: the project holding the agent that
 most needs you comes first, and inside a project the agents keep their
 order too. Read top-down, it is still a queue.
 
+An agent that is idle while something it started still runs - shells it
+left in the background, or CI on its branch's pull request - is
+`waiting`, says on what, and needs nothing from you yet. For that the
+sidebar leaves which branches have checks in progress, from each pull
+request lookup, in $XDG_STATE_HOME/agent-sidebar/checks/ for agent-scan
+(see there).
+
 A bar in the gutter marks the agents in the window you are looking at. On
 an agent's second line, `#12` is its branch's pull request, coloured by
 state, and a context size appears once the session is far enough along
@@ -66,6 +73,7 @@ without it every account says it has seen no usage yet.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -98,7 +106,8 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 Row = dict[str, Any]
-# Branch name -> {"number", "state", "draft"} for one repository.
+# Branch name -> {"number", "state", "draft", "checks_running"} for one
+# repository.
 PullRequests = dict[str, dict[str, Any]]
 
 SCAN_INTERVAL = 1.0
@@ -115,21 +124,26 @@ SAVE_KEEP = 3
 SAVE_SPACING = 600.0
 
 # agent-scan's colours, as terminal palette names so the sidebar reads in
-# the same theme as the panes beside it.
+# the same theme as the panes beside it; waiting's is the one the palette
+# has no hue left for (see agent-scan's ORANGE).
 STATE_COLOR = {
     "blocked": "yellow",
     "interrupted": "magenta",
     "done": "green",
+    "waiting": "color(208)",
     "running": "blue",
     "delegated": "cyan",
     "limited": "red",
 }
 STATE_ORDER = (
-    "blocked", "interrupted", "done", "running", "delegated", "limited",
+    "blocked", "interrupted", "done", "waiting", "running", "delegated",
+    "limited",
 )
-# A pane moving from working to one of these has stopped and is waiting on
-# you, which is the moment worth interrupting you for.
-BUSY = frozenset({"running", "delegated"})
+# A pane moving from one of these to one that needs you has stopped and is
+# waiting on you, which is the moment worth interrupting you for. Waiting
+# needs nothing, so getting there says nothing, but a run it waited on
+# ending is that moment.
+BUSY = frozenset({"running", "waiting", "delegated"})
 ATTENTION = frozenset({"blocked", "interrupted", "done"})
 PR_COLOR = {"OPEN": "green", "MERGED": "magenta", "CLOSED": "red"}
 # The context badge shows only once a session is past rot (agent-scan:
@@ -564,7 +578,7 @@ def agent_prompt(
     bottom.add_column(width=2, no_wrap=True)
     bottom.add_column(no_wrap=True)
     bottom.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
-    message = "" if row.get("message") == "-" else row.get("message", "")
+    message = row_message(row)
     message_text = Text(" " + message, style=MUTED) if message else Text("")
     bottom.add_row(
         gutter,
@@ -573,6 +587,16 @@ def agent_prompt(
         message_text,
     )
     return Group(top, middle, bottom)
+
+
+def row_message(row: Row) -> str:
+    """What an agent's third line says after its state: its message, and
+    for a waiting agent what it waits on first."""
+    message = "" if row.get("message") == "-" else row.get("message", "")
+    waiting_on = row.get("waiting_on") or ""
+    if not waiting_on:
+        return message
+    return f"on {waiting_on} · {message}" if message else f"on {waiting_on}"
 
 
 def project_prompt(project: str, count: int) -> Table:
@@ -1262,13 +1286,34 @@ async def all_panes() -> dict[str, str]:
     )
 
 
+# A check run is done once COMPLETED, whatever its conclusion; until then
+# it is QUEUED, IN_PROGRESS, WAITING, PENDING or REQUESTED. A commit status
+# has a state alone, and these are the ones still to come.
+STATUS_PENDING = frozenset({"PENDING", "EXPECTED"})
+
+
+def checks_running(rollup: Any) -> bool:
+    """Whether any of a pull request's checks are still to finish."""
+    if not isinstance(rollup, list):
+        return False
+    for check in rollup:
+        if not isinstance(check, dict):
+            continue
+        if check.get("__typename") == "StatusContext":
+            if check.get("state") in STATUS_PENDING:
+                return True
+        elif check.get("status") not in (None, "COMPLETED"):
+            return True
+    return False
+
+
 async def pull_requests(cwd: str) -> PullRequests | None:
     """The newest pull request per branch of cwd's repository, or None
     when gh cannot say (not on GitHub, offline, not logged in)."""
     try:
         proc = await asyncio.create_subprocess_exec(
             "gh", "pr", "list", "--state", "all", "--limit", "100",
-            "--json", "headRefName,number,state,isDraft",
+            "--json", "headRefName,number,state,isDraft,statusCheckRollup",
             cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
     except OSError:
@@ -1288,8 +1333,39 @@ async def pull_requests(cwd: str) -> PullRequests | None:
             "number": pr["number"],
             "state": pr["state"],
             "draft": pr.get("isDraft", False),
+            "checks_running": (pr["state"] == "OPEN" and checks_running(
+                pr.get("statusCheckRollup"))),
         })
     return prs
+
+
+def checks_path(state: Path, project: str) -> Path:
+    """Where the branches of PROJECT with checks in progress are kept for
+    agent-scan, beside the state file: one file per project, so a file's
+    age is that project's last lookup."""
+    name = hashlib.sha256(project.encode()).hexdigest()[:16]
+    return state.with_name("checks") / f"{name}.json"
+
+
+def write_checks(path: Path, project: str, prs: PullRequests | None) -> None:
+    """Keep the branches of PROJECT whose open pull request has checks in
+    progress, as PRS has them; with no PRS, because the lookup failed,
+    keep nothing, so no older answer outlives it."""
+    try:
+        if prs is None:
+            path.unlink(missing_ok=True)
+            return
+        running = sorted(branch for branch, pr in prs.items()
+                         if pr.get("checks_running"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Replaced whole, and written even when nothing changed: agent-scan
+        # trusts it by how fresh it is.
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(
+            {"project_dir": project, "running": running}) + "\n")
+        partial.replace(path)
+    except OSError:
+        pass
 
 
 async def run(*command: str, why: bool = False) -> tuple[int, str]:
@@ -1893,8 +1969,11 @@ class AgentSidebar(App[None]):
             self.run_worker(self.fetch_pull_requests(project, group[0]["cwd"]))
 
     async def fetch_pull_requests(self, project: str, cwd: str) -> None:
+        prs = await self._pull_requests(cwd)
         # A project gh cannot see simply shows no pull requests.
-        self._prs[project] = await self._pull_requests(cwd) or {}
+        self._prs[project] = prs or {}
+        await asyncio.to_thread(
+            write_checks, checks_path(self._state, project), project, prs)
         self.show_rows()
 
     def refresh_usage(self) -> None:

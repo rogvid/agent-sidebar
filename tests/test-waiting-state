@@ -1,0 +1,1002 @@
+#!/usr/bin/env -S uv run --script
+# vim: set ft=python:
+# -*- mode: python -*-
+# language: python
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#   "psutil==7.2.2",
+#   "textual==8.2.8",
+# ]
+# ///
+"""Acceptance checks for the `waiting` state, written before the change.
+
+Rogvi, 13 December 2026: "we should distinguish between the agent working
+and the agent waiting on something, like a script, ci, e.t.c. to finish."
+A session showed `done` for 27 minutes while its own test run was still
+going; its Claude footer read "2 shells still running".
+
+These are the check author's tests for TRIAL checks-first, change 1. The
+maker builds until they pass and does not edit this file. Every check is
+named after the acceptance point it proves (`point N: ...`).
+
+The contract they hold the change to:
+
+- agent-scan says `waiting` for an agent that is idle while something it
+  started still runs, and `agent-scan --json` gives every row a string
+  `waiting_on`: what the row waits on ("2 shells", "1 shell", "CI", or
+  several of them), and "" for a row in any other state.
+- Background shells are read off the pane, as every other state is.
+- CI is read from the pull-request data the sidebar already fetches: the
+  sidebar keeps it in a file under $XDG_STATE_HOME/agent-sidebar, and
+  agent-scan reads that file and runs no `gh` of its own. A file an hour
+  old, judged by its age on disk, is stale and ignored. A lookup that
+  fails leaves no stale answer behind. Either way the state falls back to
+  `done`, with nothing on stderr.
+- `blocked`, `interrupted`, `limited` and `delegated` win over `waiting`.
+- `waiting` has its own colour, its own count in the sidebar's header and
+  the status bar, sorts between `done` and `running`, and is not one of
+  the states that need you: going from running to waiting raises no alert,
+  and going from waiting to done does, as running to done does.
+
+Panes are real panes on a throwaway tmux server. The program in each is a
+stand-in named for its harness that draws a screen captured from the real
+harness, or a sample already in tests/test-agent-scan; stand-ins are
+started by absolute path, so no real harness ever starts. `gh` is a
+stand-in too, replaying real answers. Where each screen and answer came
+from is said where it is loaded.
+
+Run: tests/test-waiting-state     (or `mise run test`)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+AGENT_SCAN = REPO / "bin" / "agent-scan"
+AGENT_SIDEBAR = REPO / "bin" / "agent-sidebar"
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "waiting-state"
+
+
+def load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+def fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+# --- screens -------------------------------------------------------------
+
+# Claude Code 2.1.346, captured with `tmux capture-pane -p` on 13 December
+# 2026 and cut to the live region (from the turn's closing or spinner line
+# down); lines are otherwise byte for byte.
+#
+# Hermod's pane, idle at 01:23:55 UTC while two shells it started ran on:
+# the closing line says "2 shells still running", the mode line "2 shells".
+IDLE_2_SHELLS = fixture("claude-2.1.346-idle-2-shells.txt")
+# The check author's own pane, idle with one background shell, captured by
+# a watcher once agent-scan called the pane done.
+IDLE_1_SHELL = fixture("claude-2.1.346-idle-1-shell.txt")
+# The same pane after that shell was ended. Claude Code starts a turn when
+# a background shell finishes, so the next scan sees it running, with no
+# shell left (a second after the shell ended)...
+SHELL_ENDED_RUNNING = fixture("claude-2.1.346-shell-ended-running.txt")
+# ...and once that turn closes, idle with nothing running. That pane's
+# own closing screen could not be captured without typing into it, so this
+# is another session's (hugin feat/munin-encrypted, 01:36 UTC), idle in the
+# same mode with nothing running: the scan reads only the screen.
+SHELLS_ENDED = fixture("claude-2.1.346-shells-ended.txt")
+# Hermod's pane in a turn, two shells running (01:23:25 UTC).
+RUNNING_2_SHELLS = fixture("claude-2.1.346-running-2-shells.txt")
+# The check author's own pane in a turn, one background shell running.
+RUNNING_1_SHELL = fixture("claude-2.1.346-running-1-shell.txt")
+
+# Samples from tests/test-agent-scan, copied so that file stays the maker's
+# to change. Its docstring says where they come from: real panes of claude
+# 2.1.247 to 2.1.284, pi 0.79.0, opencode 1.18.23, and codex 0.166.0's own
+# vt100 snapshot tests.
+CLAUDE_DONE = """● Reviewer resumed from where the limit cut it off.
+✻ Waiting for 1 background agent to finish
+● The sweep came back clean.
+✻ Cooked for 2m 7s · done 11:16 PM
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⎇ main | (+441,-17)                     Model: Opus 5 | Ctx: 75.5k
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"""
+
+CLAUDE_INTERRUPTED = """● Background command "Sleep for 60 seconds" completed (exit code 0)
+
+● The
+  ⎿  Interrupted · What should Claude do instead?
+
+────────────────────────────────────────────────────────────
+❯ Run this bash command in the foreground: ping -c 40 127.0.0.1
+────────────────────────────────────────────────────────────
+  ⎇ main | (+0,-0)                        Model: Opus 5 | Ctx: 37.6k
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"""
+
+CLAUDE_DELEGATED = """● Reviewer resumed from where the limit cut it off.
+✻ Waiting for 1 background agent to finish
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⎇ main | (+441,-17)                     Model: Opus 5 | Ctx: 75.5k
+  Total: 263.2M                     Session: 17hr 7m | Block: 2hr 57m
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
+
+  ● main
+  ◯ general-purpose  Re-seeding demo.db    5m 6s · ↓ 141.7k tokens
+  ⧉  venjing"""
+
+CLAUDE_LIMITED = """❯ Tell idle panes from ones a usage limit stopped.
+  ⎿  You've hit your 5-hour limit · resets 7:50pm (Europe/London)
+     /upgrade or /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 7:50pm · esc to cancel
+
+✻ Crunched for 1s · done 6:43 PM
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⎇ main | (+0,-0)                        Model: Opus 5 | Ctx: 48.8k
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"""
+
+CLAUDE_BLOCKED = """ Edit file
+ file.txt
+ 1 -hello
+ 1 +goodbye
+ Do you want to make this edit to file.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits for this session (shift+tab)
+   3. No
+ Esc to cancel · Tab to amend"""
+
+CODEX_IDLE = """› count to 1
+
+
+• 1
+
+
+› Ask Codex to do anything
+
+  ? for shortcuts                                 100% context left"""
+
+CODEX_RUNNING = """• I'm going to search the repo for where "Change Approved" is rendered.
+
+• Explored
+  └ Search Change Approved in .
+    Read approval_overlay.rs
+
+• Working (2s • esc to interrupt)
+
+
+› Summarize recent commits
+
+  ? for shortcuts                                 100% context left"""
+
+PI_IDLE = """ Update Available
+ New version 0.99.1 is available. Run pi update
+ Changelog: https://pi.dev/changelog
+────────────────────────────────────────────────────────────
+────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────
+~/projects/app (main)
+0.0%/0 (auto)                                                        unknown"""
+
+PI_RUNNING = """ please be slow
+
+ ⠋ Working...
+
+────────────────────────────────────────────────────────────
+────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────
+~/projects/app (main)
+0.0%/0 (auto)                                                        unknown"""
+
+OPENCODE_IDLE = """  ┃  Build · GLM-4.5-Flash Z.AI
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+   ~/work/flowform 12.4K (9%) ctrl+p commands • OpenCode 1.18.23"""
+
+SHELLS_FOOTER = "2 shells still running"
+
+
+def with_shells(sample: str) -> str:
+    """A sample with Hermod's '2 shells still running' footer added.
+
+    No live pane was captured blocked, interrupted, limited or delegated
+    with shells running, so Hermod (msg 1768) settled that point 5 is built
+    this way: the footer text of the screen that set this off, on the mode
+    line (`⏵⏵`) where the sample has one, else as a last row of its own.
+    CLAUDE_DONE with the same footer is the control: it must read waiting,
+    so the footer is one the scan reads at all.
+    """
+    lines = sample.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].lstrip().startswith("⏵⏵"):
+            lines[i] += f" · {SHELLS_FOOTER}"
+            return "\n".join(lines)
+    return sample + f"\n  {SHELLS_FOOTER}"
+
+
+# --- gh ------------------------------------------------------------------
+
+# gh 2.103.3, `gh pr list -R python/cpython --state all --limit 40 --json
+# headRefName,number,state,isDraft,statusCheckRollup` at 01:23:48 UTC on 13
+# December 2026: the sidebar's own query plus the checks field. Four of the
+# forty entries, each unchanged. python/cpython because it is public: the
+# agent-sidebar repository is public, and the private repositories that had
+# pull requests at the time may not be quoted in it.
+GH_CHECKS = FIXTURES / "gh-2.103.3-pr-list-checks-in-progress.json"
+# #163579 and #163578 have checks in progress; #163577's all passed;
+# #163574's finished with one failed.
+IN_PROGRESS = "gh-56040-pydoc-directory"
+IN_PROGRESS_TOO = "gh-110501-mbox-from-line"
+PASSED = "docs/style/context-variables-common-noun"
+FAILED = "ft-borrow-cells"
+NO_PR = "no-pull-request"
+# The same query at 01:39:43 UTC, after #163579's checks had all finished,
+# from a watcher polling it every two minutes: the same four entries.
+GH_FINISHED = FIXTURES / "gh-2.103.3-pr-list-checks-finished.json"
+# The same query with no network (run in an unshared network namespace):
+# exit 1 and this on stderr.
+GH_OFFLINE = FIXTURES / "gh-2.103.3-pr-list-offline.stderr"
+# The same query, once, minutes earlier: GitHub's API timed out. Exit 1.
+GH_504 = FIXTURES / "gh-2.103.3-pr-list-504.stderr"
+
+GH_STAND_IN = """#!/bin/bash
+# gh, replaying what $GH_MODE names; every call is logged.
+printf '%s\\n' "$*" >> "$GH_LOG"
+case "$(cat "$GH_MODE")" in
+  answer:*) cat -- "$(cut -d: -f2- < "$GH_MODE")" ;;
+  fail:*) cat -- "$(cut -d: -f2- < "$GH_MODE")" >&2; exit 1 ;;
+esac
+"""
+
+# A harness stand-in draws $SCREEN, then $SCREEN.1, $SCREEN.2 and so on as
+# each appears. It waits with bash's own `read`, so it has no child process
+# for a scan to mistake for a background shell.
+HARNESS_STAND_IN = """#!/bin/bash
+screen=$SCREEN; n=0
+while :; do
+  printf '\\033[H\\033[2J'; cat -- "$screen"
+  n=$((n + 1)); screen=$SCREEN.$n
+  while [ ! -e "$screen" ]; do read -r -t 0.1 _; done
+done
+"""
+
+
+# --- the throwaway tmux server ------------------------------------------
+
+class Server:
+    """A tmux server with agent panes, and agent-scan pointed at it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.socket = f"waiting-state-test-{os.getpid()}"
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        for harness in ("claude", "codex", "pi", "opencode"):
+            path = self.bin / harness
+            path.write_text(HARNESS_STAND_IN)
+            path.chmod(0o755)
+        gh = self.bin / "gh"
+        gh.write_text(GH_STAND_IN)
+        gh.chmod(0o755)
+        self.gh_log = root / "gh-calls.log"
+        self.gh_log.touch()
+        self.gh_mode = root / "gh-mode"
+        self.gh_mode.write_text(f"answer:{GH_CHECKS}")
+        self.state = root / "state"
+        (root / "config" / "agent-sidebar").mkdir(parents=True)
+        self.screens = root / "screens"
+        self.screens.mkdir()
+        self.env = os.environ | {
+            # This repository's tools, not the installed ones; the stand-ins
+            # before anything real.
+            "PATH": f"{self.bin}:{REPO / 'bin'}:{os.environ['PATH']}",
+            "SHELL": "/bin/sh",
+            "XDG_STATE_HOME": str(self.state),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "GH_LOG": str(self.gh_log),
+            "GH_MODE": str(self.gh_mode),
+        }
+        for variable in ("TMUX", "TMUX_PANE", "CLAUDE_CONFIG_DIR",
+                         "CODEX_HOME", "PI_CODING_AGENT_DIR"):
+            self.env.pop(variable, None)
+        self.panes: dict[str, str] = {}
+        self.screen_files: dict[str, Path] = {}
+        self.tmux("-f", "/dev/null", "new-session", "-d", "-s", "scan",
+                  "-x", "240", "-y", "60")
+        self.env["TMUX"] = (
+            self.tmux("display-message", "-p", "#{socket_path}") + ",0,0")
+
+    def tmux(self, *args: str) -> str:
+        return subprocess.run(
+            ["tmux", "-L", self.socket, *args], env=self.env, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+
+    def add(self, name: str, harness: str, screen: str,
+            cwd: Path | None = None) -> None:
+        path = self.screens / f"{len(self.panes)}.txt"
+        path.write_text(screen + "\n", encoding="utf-8")
+        cwd = cwd or self.root / "plain"
+        cwd.mkdir(exist_ok=True)
+        self.panes[name] = self.tmux(
+            "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "scan:",
+            "-c", str(cwd), "-e", f"SCREEN={path}", str(self.bin / harness),
+        )
+        self.screen_files[name] = path
+
+    def change(self, name: str, screen: str) -> None:
+        """Draw SCREEN in place of what the pane shows."""
+        path = self.screen_files[name]
+        n = 1
+        while path.with_name(f"{path.name}.{n}").exists():
+            n += 1
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(screen + "\n", encoding="utf-8")
+        tmp.rename(path.with_name(f"{path.name}.{n}"))
+        self.settle({name: screen})
+
+    def settle(self, screens: dict[str, str]) -> None:
+        """Wait until each pane shows the first and last rows of its screen."""
+        deadline = time.time() + 15
+        for name, screen in screens.items():
+            rows = [r.strip() for r in screen.splitlines() if r.strip()]
+            while True:
+                shown = [r.strip() for r in self.tmux(
+                    "capture-pane", "-p", "-t", self.panes[name]).splitlines()]
+                if shown and rows[0] in shown and rows[-1] in shown:
+                    break
+                if time.time() > deadline:
+                    raise RuntimeError(f"pane {name} never drew its screen")
+                time.sleep(0.05)
+
+    def scan(self, *flags: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(AGENT_SCAN), *flags], env=self.env,
+                              capture_output=True, text=True)
+
+    def rows(self) -> tuple[dict[str, dict | None], str]:
+        """Each named pane's --json row, and what the scan put on stderr."""
+        done = self.scan("--json")
+        if done.returncode != 0:
+            raise RuntimeError(f"agent-scan --json failed: {done.stderr}")
+        by_pane = {r["pane_id"]: r for r in json.loads(done.stdout)}
+        return ({name: by_pane.get(pane) for name, pane in self.panes.items()},
+                done.stderr)
+
+    def gh_calls(self) -> list[str]:
+        return self.gh_log.read_text().splitlines()
+
+    def close(self) -> None:
+        subprocess.run(["tmux", "-L", self.socket, "kill-server"],
+                       env=self.env, capture_output=True)
+        (Path(self.env.get("TMUX_TMPDIR") or "/tmp")
+         / f"tmux-{os.getuid()}" / self.socket).unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def server() -> Iterator[Server]:
+    with tempfile.TemporaryDirectory() as tmp:
+        s = Server(Path(tmp).resolve())
+        try:
+            yield s
+        finally:
+            s.close()
+
+
+# --- checking ------------------------------------------------------------
+
+class Results:
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, name: str, test: Callable[[], tuple[bool, str]]) -> None:
+        """Run one check; one that raises fails with what it raised, and the
+        rest still run."""
+        try:
+            ok, detail = test()
+        except Exception as error:  # noqa: BLE001 - every failure is reported
+            ok, detail = False, f"raised {type(error).__name__}: {error}"
+        self.passed += ok
+        self.failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'}  {name:72} {'' if ok else detail}")
+
+
+def waiting_on(row: dict | None) -> str:
+    if row is None:
+        return "<no row>"
+    if "waiting_on" not in row:
+        return "<no waiting_on field>"
+    return repr(row["waiting_on"])
+
+
+def expect(row: dict | None, state: str, on: str | None = None,
+           not_on: tuple[str, ...] = ()) -> tuple[bool, str]:
+    """ROW is in STATE; waiting_on matches the pattern ON for a waiting row,
+    and is "" for any other."""
+    ok = row is not None and row.get("state") == state
+    value = row.get("waiting_on") if row else None
+    if state == "waiting":
+        ok = (ok and isinstance(value, str) and on is not None
+              and re.search(on, value) is not None
+              and not any(re.search(p, value) for p in not_on))
+        want = f"state=waiting, waiting_on matching {on!r}"
+        if not_on:
+            want += f" and not {' or '.join(map(repr, not_on))}"
+    else:
+        ok = ok and value == ""
+        want = f'state={state}, waiting_on=""'
+    got = (f"state={row.get('state')!r}, waiting_on={waiting_on(row)}"
+           if row else "no row for the pane")
+    return ok, f"want {want}; got {got}"
+
+
+# What uv says on stderr when it first sets up a script's environment: not
+# agent-scan's to answer for.
+UV_SETUP = re.compile(r"^(Installed|Resolved|Prepared|Downloaded|Uninstalled|"
+                      r"Audited) \d+ packages? in \S+$")
+
+
+def own_stderr(text: str) -> str:
+    return "\n".join(line for line in text.splitlines()
+                     if not UV_SETUP.match(line))
+
+
+SHELLS_2 = r"\b2 shells\b"
+SHELL_1 = r"\b1 shell\b"
+CI = r"\bCI\b"
+
+
+# --- points 1, 2, 4, 5, 7: agent-scan on real panes ----------------------
+
+PANE_CASES = (
+    # (check name, harness, screen, state, waiting_on pattern, not)
+    ("point 1: the agent working, one shell running, is running",
+     "claude", RUNNING_1_SHELL, "running", None, ()),
+    ("point 1: the agent working, two shells running, is running",
+     "claude", RUNNING_2_SHELLS, "running", None, ()),
+    ("point 2: idle claude, two shells still running, is waiting on them",
+     "claude", IDLE_2_SHELLS, "waiting", SHELLS_2, (CI,)),
+    ("point 2: idle claude, one shell still running, is waiting on it",
+     "claude", IDLE_1_SHELL, "waiting", SHELL_1, (CI, r"\b1 shells\b")),
+    ("point 4: idle claude with nothing running is done",
+     "claude", CLAUDE_DONE, "done", None, ()),
+    ("point 4: idle claude after its shells ended is done",
+     "claude", SHELLS_ENDED, "done", None, ()),
+    ("point 5: control - done sample with the shells footer is waiting",
+     "claude", with_shells(CLAUDE_DONE), "waiting", SHELLS_2, ()),
+    ("point 5: blocked wins over waiting on shells",
+     "claude", with_shells(CLAUDE_BLOCKED), "blocked", None, ()),
+    ("point 5: interrupted wins over waiting on shells",
+     "claude", with_shells(CLAUDE_INTERRUPTED), "interrupted", None, ()),
+    ("point 5: limited wins over waiting on shells",
+     "claude", with_shells(CLAUDE_LIMITED), "limited", None, ()),
+    ("point 5: delegated wins over waiting on shells",
+     "claude", with_shells(CLAUDE_DELEGATED), "delegated", None, ()),
+    ("point 7: idle codex is still done", "codex", CODEX_IDLE, "done",
+     None, ()),
+    ("point 7: working codex is still running", "codex", CODEX_RUNNING,
+     "running", None, ()),
+    ("point 7: idle pi is still done", "pi", PI_IDLE, "done", None, ()),
+    ("point 7: working pi is still running", "pi", PI_RUNNING, "running",
+     None, ()),
+    ("point 7: idle opencode is still done", "opencode", OPENCODE_IDLE,
+     "done", None, ()),
+)
+
+# A shell that ends between two scans: the pane first shows the first
+# screen, then the second.
+ENDS_BETWEEN = "shell ends between scans"
+
+
+def pane_checks(results: Results) -> None:
+    with server() as s:
+        for name, harness, screen, *_ in PANE_CASES:
+            s.add(name, harness, screen)
+        s.add(ENDS_BETWEEN, "claude", IDLE_1_SHELL)
+        s.settle({name: screen for name, _, screen, *_ in PANE_CASES}
+                 | {ENDS_BETWEEN: IDLE_1_SHELL})
+        rows, stderr = s.rows()
+        stderr = own_stderr(stderr)
+        said = (stderr == "", "" if stderr == ""
+                else f"; and the scan said on stderr {stderr!r}")
+        for name, _harness, _screen, state, on, not_on in PANE_CASES:
+            results.check(name, lambda: both(
+                expect(rows[name], state, on, not_on), said))
+
+        def table_row() -> tuple[bool, str]:
+            target = s.tmux("display-message", "-p", "-t",
+                            s.panes[PANE_CASES[2][0]],
+                            "#{session_name}:#{window_index}.#{pane_index}")
+            line = next((line for line in s.scan("--no-color").stdout
+                         .splitlines() if f" {target} " in line), None)
+            return (line is not None and " waiting " in line,
+                    f"want the row of {target} to say waiting; got {line!r}")
+
+        results.check(
+            "point 2: the table names the state of a waiting agent",
+            table_row)
+
+        results.check(
+            "point 4: before a shell ends, its idle session is waiting",
+            lambda: expect(rows[ENDS_BETWEEN], "waiting", SHELL_1))
+        s.change(ENDS_BETWEEN, SHELL_ENDED_RUNNING)
+        woken, _ = s.rows()
+        results.check(
+            "point 4: the shell ends and claude takes it up: running, not "
+            "waiting",
+            lambda: expect(woken[ENDS_BETWEEN], "running"))
+        s.change(ENDS_BETWEEN, SHELLS_ENDED)
+        after, _ = s.rows()
+        results.check(
+            "point 4: one that was waiting is done at the next scan after "
+            "its run ends",
+            lambda: expect(after[ENDS_BETWEEN], "done"))
+
+        results.check(
+            "point 6: the status bar counts waiting agents",
+            lambda: status_bar_check(s))
+
+
+def status_bar_check(s: Server) -> tuple[bool, str]:
+    out = s.scan("--tmux").stdout
+    color = SCAN.TMUX_STATE_COLOR["waiting"]
+    waiting = sum(1 for *_, state, _on, _n in PANE_CASES if state == "waiting")
+    want = f"#[fg={color}]● {waiting}"
+    return want in out, f"want {want!r} in the status bar; got {out!r}"
+
+
+# --- point 3: CI, through the sidebar's pull-request data ---------------
+
+def make_worktrees(root: Path) -> dict[str, Path]:
+    """One repository: its main checkout on a branch with no pull request,
+    and a worktree per pull request branch the gh answer has."""
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t",
+             "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+             *args],
+            cwd=cwd, check=True, capture_output=True, text=True)
+
+    app = root / "app"
+    git(root, "init", "-q", "-b", NO_PR, str(app))
+    git(app, "commit", "-q", "--allow-empty", "--no-verify", "-m", "init")
+    trees = {NO_PR: app}
+    for i, branch in enumerate((IN_PROGRESS, IN_PROGRESS_TOO, PASSED, FAILED)):
+        tree = root / f"app-{i}"
+        git(app, "worktree", "add", "-q", "-b", branch, str(tree))
+        trees[branch] = tree
+    return trees
+
+
+class Sidebar:
+    """The real sidebar, headless, on the throwaway server: its own scan
+    (agent-scan --json) and its own pull-request lookup (gh)."""
+
+    def __init__(self, s: Server) -> None:
+        self.s = s
+        self.ran: list[tuple[str, ...]] = []
+
+    async def run(self, *command: str, why: bool = False) -> tuple[int, str]:
+        self.ran.append(command)
+        return 0, ""
+
+    async def until(self, ready: Callable[[], bool], seconds: float) -> bool:
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if await asyncio.to_thread(ready):
+                return True
+            await asyncio.sleep(0.25)
+        return False
+
+    async def session(self, ready: Callable[[], bool],
+                      seconds: float = 20.0) -> bool:
+        """Run a fresh sidebar until READY holds, or SECONDS pass."""
+        saved = {k: os.environ.get(k) for k in self.s.env}
+        os.environ.update(self.s.env)
+        try:
+            async def nothing() -> set[str]:
+                return set()
+
+            async def no_panes() -> dict[str, str]:
+                return {}
+
+            async def no_usage() -> dict[str, dict]:
+                return {}
+
+            app = SIDEBAR.AgentSidebar(
+                panes_here=nothing, run=self.run, accounts=lambda: [],
+                usage=no_usage, panes=no_panes,
+                state=self.s.state / "agent-sidebar" / "state.json",
+                messages=self.s.root / "messages",
+            )
+            async with app.run_test(size=(36, 60)) as pilot:
+                await pilot.pause(0.1)
+                return await self.until(ready, seconds)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def quiet(done: subprocess.CompletedProcess[str]) -> tuple[bool, str]:
+    """The scan exited 0 with nothing of its own on stderr."""
+    said = own_stderr(done.stderr)
+    ok = done.returncode == 0 and said == ""
+    return ok, "" if ok else (f"; and the scan exited {done.returncode} "
+                              f"with stderr={said!r}")
+
+
+def both(first: tuple[bool, str], second: tuple[bool, str]) -> tuple[bool, str]:
+    return first[0] and second[0], first[1] + second[1]
+
+
+async def ci_checks(results: Results) -> None:
+    with server() as s:
+        trees = make_worktrees(s.root)
+        for branch, tree in trees.items():
+            s.add(branch, "claude", CLAUDE_DONE, tree)
+        blocked = "blocked on a branch whose CI runs"
+        s.add(blocked, "claude", CLAUDE_BLOCKED, trees[IN_PROGRESS_TOO])
+        # Its own pane shows shells as well: both at once.
+        shells_too = "idle with shells on a branch whose CI runs"
+        s.add(shells_too, "claude", IDLE_2_SHELLS, trees[IN_PROGRESS])
+        s.settle({b: CLAUDE_DONE for b in trees}
+                 | {blocked: CLAUDE_BLOCKED, shells_too: IDLE_2_SHELLS})
+        sidebar = Sidebar(s)
+
+        def scan_says(name: str, state: str) -> Callable[[], bool]:
+            return lambda: s.rows()[0][name]["state"] == state
+
+        def row_of(done: subprocess.CompletedProcess[str],
+                   name: str) -> dict | None:
+            rows = {r["pane_id"]: r for r in json.loads(done.stdout or "[]")}
+            return rows.get(s.panes[name])
+
+        before = s.scan("--json")
+        results.check(
+            "point 3: before any lookup, an idle session is done, and "
+            "agent-scan ran no gh",
+            lambda: both(expect(row_of(before, IN_PROGRESS), "done"), (
+                s.gh_calls() == [],
+                "" if s.gh_calls() == []
+                else f"; and agent-scan ran gh: {s.gh_calls()}")))
+
+        await sidebar.session(scan_says(IN_PROGRESS, "waiting"), 15)
+        lookups = s.gh_calls()
+        found = s.scan("--json")
+        results.check(
+            "point 3: idle, open pull request with checks in progress: "
+            "waiting on CI",
+            lambda: both(expect(row_of(found, IN_PROGRESS), "waiting", CI,
+                                (r"shell",)), quiet(found)))
+        results.check(
+            "point 3: checks that failed are not waited on: done",
+            lambda: expect(row_of(found, FAILED), "done"))
+        results.check(
+            "point 3: checks that passed are not waited on: done",
+            lambda: expect(row_of(found, PASSED), "done"))
+        results.check(
+            "point 3: a branch with no pull request is done",
+            lambda: expect(row_of(found, NO_PR), "done"))
+        results.check(
+            "point 3: shells and CI at once: waiting on both",
+            lambda: expect(row_of(found, shells_too), "waiting",
+                           rf"{SHELLS_2}.*{CI}|{CI}.*{SHELLS_2}"))
+        results.check(
+            "point 5: blocked wins over waiting on CI",
+            lambda: expect(row_of(found, blocked), "blocked"))
+
+        for _ in range(3):
+            again = s.scan("--json")
+
+        def no_network() -> tuple[bool, str]:
+            calls = s.gh_calls()
+            ok = (calls == lookups and 0 < len(lookups) <= 2
+                  and all(c.startswith("pr list") for c in calls))
+            return both(expect(row_of(again, IN_PROGRESS), "waiting", CI), (
+                ok, "" if ok else f"; want only the sidebar's one lookup "
+                f"per project, {lookups}, after three more scans; got {calls}"))
+
+        results.check(
+            "point 3: three scans later, still waiting on CI, with no gh "
+            "call but the sidebar's own",
+            no_network)
+
+        # Stale: every file the sidebar left is an hour old.
+        hour_ago = time.time() - 3600
+        for path in s.state.rglob("*"):
+            os.utime(path, (hour_ago, hour_ago))
+        stale = s.scan("--json")
+        results.check(
+            "point 3: pull-request data an hour old falls back to done, "
+            "silently",
+            lambda: both(expect(row_of(stale, IN_PROGRESS), "done"),
+                         quiet(stale)))
+        now = time.time()
+        for path in s.state.rglob("*"):
+            os.utime(path, (now, now))
+
+        for label, failure in (("offline", GH_OFFLINE),
+                               ("timing out", GH_504)):
+            # Fresh data saying CI runs first, so falling back shows.
+            s.gh_mode.write_text(f"answer:{GH_CHECKS}")
+            await sidebar.session(scan_says(IN_PROGRESS, "waiting"), 15)
+            fresh = s.scan("--json")
+            s.gh_mode.write_text(f"fail:{failure}")
+            asked = len(s.gh_calls())
+            await sidebar.session(
+                lambda asked=asked: len(s.gh_calls()) > asked
+                and s.rows()[0][IN_PROGRESS]["state"] == "done", 10)
+            failed = s.scan("--json")
+            results.check(
+                f"point 3: gh {label}: waiting on CI before the lookup fails",
+                lambda fresh=fresh: expect(row_of(fresh, IN_PROGRESS),
+                                           "waiting", CI))
+            results.check(
+                f"point 3: gh {label}: the lookup fails, the state falls "
+                "back to done without an error",
+                lambda failed=failed: both(
+                    expect(row_of(failed, IN_PROGRESS), "done"),
+                    quiet(failed)))
+
+        # The run ends: the next lookup finds every check finished.
+        s.gh_mode.write_text(f"answer:{GH_CHECKS}")
+        await sidebar.session(scan_says(IN_PROGRESS, "waiting"), 15)
+        s.gh_mode.write_text(f"answer:{GH_FINISHED}")
+        asked = len(s.gh_calls())
+        await sidebar.session(
+            lambda: len(s.gh_calls()) > asked
+            and s.rows()[0][IN_PROGRESS]["state"] == "done", 10)
+        ended = s.scan("--json")
+        results.check(
+            "point 4: waiting on CI is done at the next scan after the "
+            "checks finish",
+            lambda: expect(row_of(ended, IN_PROGRESS), "done"))
+        # A sidebar's last scan can outlive it; let it finish in this loop.
+        await asyncio.sleep(2)
+
+
+# --- point 6: the sidebar -----------------------------------------------
+
+def scan_row(**overrides):
+    """An agent-scan Row with every field filled."""
+    fields = dict(
+        state="done", project="koyr", branch="main", target="s:1.0",
+        pane_id="%1", cwd="/tmp/koyr", agent="claude", context="10.0k",
+        duration="5m", since=300.0, block="1h", weekly="-", age="2h",
+        message="hello", flag=" ",
+    )
+    return SCAN.Row(**(fields | overrides))
+
+
+def sidebar_row(pane_id: str, state: str, **overrides) -> dict:
+    """An agent-scan --json row with every field filled."""
+    return dict(
+        state=state, project="koyr", branch="main", target="s:1.0",
+        pane_id=pane_id, cwd="/src/koyr", agent="claude", context="10.0k",
+        context_level="ok", duration="5m", since=300.0, block="1h",
+        weekly="-", age="2h", message="hello", flag=" ", waiting_on="",
+    ) | overrides
+
+
+def styled(renderable) -> str:
+    from rich.console import Console
+    console = Console(file=io.StringIO(), width=34, color_system="standard",
+                      force_terminal=True)
+    console.print(renderable)
+    return console.file.getvalue()
+
+
+def distinct_colour(colours: dict[str, str]) -> tuple[bool, str]:
+    mine = colours.get("waiting")
+    others = {s: c for s, c in colours.items() if s != "waiting"}
+    clash = [s for s, c in others.items() if c == mine]
+    return (mine is not None and not clash and mine != "default",
+            f"waiting={mine!r}, shared with {clash}" if mine
+            else "no colour for waiting")
+
+
+def between(order, before: str, after: str) -> tuple[bool, str]:
+    order = list(order)
+    ok = ("waiting" in order and order.index(before) + 1
+          == order.index("waiting") == order.index(after) - 1)
+    return ok, f"want {before}, waiting, {after} in turn; got {order}"
+
+
+async def alert_checks(results: Results) -> None:
+    """Announcements, on the sidebar fed scans it is handed."""
+    rows: list[dict] = [sidebar_row("%1", "running")]
+    ran: list[tuple[str, ...]] = []
+
+    async def scan():
+        return rows
+
+    async def nothing():
+        return set()
+
+    async def no_prs(_cwd):
+        return {}
+
+    async def record(*command, why=False):
+        ran.append(command)
+        return 0, ""
+
+    app = SIDEBAR.AgentSidebar(scan=scan, panes_here=nothing, run=record,
+                               pull_requests=no_prs, accounts=lambda: [])
+
+    def said() -> list[str]:
+        return [c[-1] for c in ran if c[:2] == ("tmux", "display-message")]
+
+    async with app.run_test(size=(36, 30)) as pilot:
+        await pilot.pause(0.3)
+        rows[:] = [sidebar_row("%1", "waiting", waiting_on="2 shells")]
+        app.action_rescan()
+        await pilot.pause(0.3)
+        on_waiting = said()
+        rows[:] = [sidebar_row("%1", "done")]
+        app.action_rescan()
+        await pilot.pause(0.3)
+        on_done = said()[len(on_waiting):]
+        want = ["koyr/main done: hello"]
+        results.check(
+            "point 6: running to waiting raises no alert; waiting to done "
+            "alerts, as running to done does",
+            lambda: (on_waiting == [] and on_done == want,
+                     f"want no announcement, then {want}; got "
+                     f"{on_waiting}, then {on_done}"))
+
+
+def sidebar_checks(results: Results) -> None:
+    results.check("point 6: waiting has its own colour in the sidebar",
+                  lambda: distinct_colour(SIDEBAR.STATE_COLOR))
+    results.check("point 6: and in agent-scan's table",
+                  lambda: distinct_colour(SCAN.STATE_COLOR))
+    results.check("point 6: and in the status bar",
+                  lambda: distinct_colour(SCAN.TMUX_STATE_COLOR))
+    results.check(
+        "point 6: a waiting agent's row draws its state in that colour",
+        lambda: (lambda shown, want: (
+            want in shown,
+            f"want {want!r} in the row; got {shown!r}"))(
+                styled(SIDEBAR.agent_prompt(
+                    sidebar_row("%1", "waiting", message="-"), here=False)),
+                styled(SIDEBAR.Text("waiting",
+                                    style=SIDEBAR.STATE_COLOR["waiting"]))
+                .split("\x1b[0m")[0]))
+
+    def header() -> tuple[bool, str]:
+        text = SIDEBAR.summary([sidebar_row("%1", "running"),
+                                sidebar_row("%2", "waiting"),
+                                sidebar_row("%3", "done")])
+        styles = [str(span.style) for span in text.spans]
+        want = [SIDEBAR.STATE_COLOR[s] for s in ("done", "waiting", "running")]
+        return (text.plain == "● 1 ● 1 ● 1" and styles == want,
+                f"want '● 1 ● 1 ● 1' in {want}; got {text.plain!r} in {styles}")
+
+    results.check("point 6: waiting has its own count in the header, "
+                  "between done and running", header)
+    results.check("point 6: waiting sorts between done and running "
+                  "(sidebar)", lambda: between(SIDEBAR.STATE_ORDER, "done",
+                                               "running"))
+    results.check("point 6: waiting sorts between done and running "
+                  "(agent-scan)", lambda: between(
+                      sorted(SCAN.STATE_ORDER, key=SCAN.STATE_ORDER.get),
+                      "done", "running"))
+
+    def queue() -> tuple[bool, str]:
+        rows = [scan_row(target="s:1.0", state="running", since=1.0),
+                scan_row(target="s:1.1", state="waiting", since=1.0),
+                scan_row(target="s:1.2", state="done", since=1.0)]
+        got = [r.state for r in sorted(rows, key=SCAN.sort_key)]
+        return (got == ["done", "waiting", "running"],
+                f"want done, waiting, running; got {got}")
+
+    results.check("point 6: agent-scan's rows come out done, waiting, "
+                  "running", queue)
+    results.check(
+        "point 6: waiting is not in the needs-attention group",
+        lambda: ("waiting" not in SIDEBAR.ATTENTION
+                 and "waiting" in SIDEBAR.STATE_ORDER,
+                 f"ATTENTION={sorted(SIDEBAR.ATTENTION)}, "
+                 f"STATE_ORDER={SIDEBAR.STATE_ORDER}"))
+    asyncio.run(alert_checks(results))
+
+
+# --- point 8: the words -------------------------------------------------
+
+def help_checks(results: Results) -> None:
+    def help_text() -> tuple[bool, str]:
+        out = subprocess.run([str(AGENT_SCAN), "--help"], capture_output=True,
+                             text=True).stdout
+        states = [line for line in out.splitlines()
+                  if re.match(r"^\s+(blocked|done|running|waiting)\s{2,}\S",
+                              line)]
+        return (any(line.split()[0] == "waiting" for line in states),
+                f"want a `waiting` line among the states; got {states}")
+
+    results.check("point 8: agent-scan --help names the waiting state",
+                  help_text)
+
+    def readme() -> tuple[bool, str]:
+        text = (REPO / "README.md").read_text()
+        # The README already says agents are "waiting for you"; that is
+        # not this state.
+        found = [m.group(0) for m in re.finditer(
+            r".{0,40}\bwaiting\b(?! for you).{0,40}", text)]
+        return bool(found), "want the README to name the waiting state; " \
+            "it only says 'waiting for you'"
+
+    results.check("point 8: the README names the waiting state", readme)
+
+    def skill() -> tuple[bool, str]:
+        text = (REPO / "skills" / "agent-sidebar" / "SKILL.md").read_text()
+        order = [line for line in text.splitlines()
+                 if line.startswith("- `state`")]
+        return (any("done > waiting > running" in line for line in order),
+                f"want 'done > waiting > running' in the skill's state "
+                f"order; got {order}")
+
+    results.check("point 8: the agent-sidebar skill names the waiting state",
+                  skill)
+
+
+# --- main ----------------------------------------------------------------
+
+SCAN = None
+SIDEBAR = None
+
+
+def main() -> int:
+    global SCAN, SIDEBAR
+    # Settings and saves stay out of the user's own folders, and git calls
+    # from a pre-commit hook out of this repository.
+    os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
+    os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp()
+    for var in [v for v in os.environ
+                if v.startswith(("GIT_", "AGENT_SIDEBAR_"))]:
+        del os.environ[var]
+    os.environ["GIT_CEILING_DIRECTORIES"] = tempfile.gettempdir()
+    SCAN = load("agent_scan", AGENT_SCAN)
+    SIDEBAR = load("agent_sidebar", AGENT_SIDEBAR)
+    results = Results()
+    pane_checks(results)
+    asyncio.run(ci_checks(results))
+    sidebar_checks(results)
+    help_checks(results)
+    total = results.passed + results.failed
+    print(f"\n{results.passed}/{total} passed")
+    return 1 if results.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

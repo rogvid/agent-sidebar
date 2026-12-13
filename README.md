@@ -78,6 +78,22 @@ Everything else is in `~/.config/agent-sidebar/config.toml`: the sessions to lea
 
 ## Using it
 
+Each agent is in one state, most urgent first:
+
+| State | The agent |
+|-------|-----------|
+| `blocked` | Stopped on a dialog until you answer it |
+| `interrupted` | Was stopped by you and asks what to do instead |
+| `done` | Finished its turn, and nothing it started still runs |
+| `waiting` | Finished its turn, but something it started still runs: shells it left in the background, or CI on its branch's pull request |
+| `running` | Is working |
+| `delegated` | Waits for agents it started to report back |
+| `limited` | Is stopped by a usage limit until it resets |
+
+When an agent in another window becomes `blocked`, `interrupted` or `done`, tmux says so on the status line.
+`waiting` raises no alert: the alert comes when the run ends and the agent is `done`.
+CI is known only while a sidebar runs, since the sidebar looks up the pull requests (with `gh`, every two minutes) and agent-scan reads what it found.
+
 In the sidebar, `?` lists every key and `ctrl+p` searches them.
 The ones used most:
 

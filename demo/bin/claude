@@ -12,6 +12,10 @@
 #             goes on at AGENT_DEMO_NEXT_STEP and finishes with
 #             AGENT_DEMO_NEXT_REPLY
 #   done      has finished with AGENT_DEMO_REPLY
+#   waiting   has finished with AGENT_DEMO_REPLY, while AGENT_DEMO_SHELLS
+#             (default 2) shells it started run on for AGENT_DEMO_SECONDS;
+#             then, as claude does when a background shell ends, it takes
+#             their output up in a short turn and finishes
 #
 # Started with no scene - as the sidebar's new worktree starts it - it runs
 # a short task of its own and finishes.
@@ -32,13 +36,19 @@ rule() {
     printf '\e[2m%s\e[0m\n' "${line// /─}"
 }
 
+# footer ADDED DELETED CONTEXT [SHELLS]: the input box and statusline, and
+# with SHELLS the count of background shells claude puts on its mode line.
 footer() {
+    local mode='bypass permissions on (shift+tab to cycle)'
+    if [[ -n "${4:-}" ]]; then
+        mode="bypass permissions on · $4 · ↓ to manage"
+    fi
     rule
     printf '\e[1m❯\e[0m\n'
     rule
     printf '  \e[2m⎇ %s | (+%s,-%s)   Model: Opus 5 | Ctx: %s\e[0m\n' \
         "${branch:-main}" "$1" "$2" "$3"
-    printf '  \e[2m⏵⏵ bypass permissions on (shift+tab to cycle)\e[0m\n'
+    printf '  \e[2m⏵⏵ %s\e[0m\n' "${mode}"
 }
 
 prompt() {
@@ -65,6 +75,17 @@ draw_done() {
     footer "$((${#reply} * 3))" "$((${#task} / 2))" "$((${#reply} + 20)).4k"
 }
 
+draw_waiting() {
+    local shells="${AGENT_DEMO_SHELLS:-2} shells"
+    [[ "${AGENT_DEMO_SHELLS:-2}" == 1 ]] && shells="1 shell"
+    prompt
+    printf '\e[1m●\e[0m %s\n\n' "${reply}"
+    printf '\e[2m✻ Worked for 1m 27s · done %s · %s still running\e[0m\n' \
+        "${done_at}" "${shells}"
+    footer "$((${#reply} * 3))" "$((${#task} / 2))" "$((${#reply} + 20)).4k" \
+        "${shells}"
+}
+
 draw_blocked() {
     prompt
     printf '\e[1m●\e[0m The limiter goes in front of every public route.\n\n'
@@ -84,20 +105,28 @@ draw() {
     case "${scene}" in
     running) draw_running ;;
     blocked) draw_blocked ;;
+    waiting) draw_waiting ;;
     *) draw_done ;;
     esac
 }
 
 printf '\e[?25l'
 trap draw WINCH
+done_at="$(date '+%-I:%M %p')"
 while :; do
     if [[ "${scene}" == running ]] && ((SECONDS - started >= seconds)); then
         scene="done"
     fi
+    if [[ "${scene}" == waiting ]] && ((SECONDS - started >= seconds)); then
+        scene=running started="${SECONDS}" seconds=4
+        step="Background command \"Run the test suite\" completed (exit code 0)"
+        reply="${AGENT_DEMO_NEXT_REPLY:-The test suite passed.}"
+    fi
     draw
-    # A running screen ticks; the rest wait for a key, and redraw on resize.
+    # A running or waiting screen ticks; the rest wait for a key, and
+    # redraw on resize.
     key=""
-    if [[ "${scene}" == running ]]; then
+    if [[ "${scene}" == running || "${scene}" == waiting ]]; then
         read -rsn1 -t 1 key || true
     else
         read -rsn1 key || true
