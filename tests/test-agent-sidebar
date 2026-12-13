@@ -217,10 +217,6 @@ async def waiting_cases(mod) -> list[tuple[str, bool, str]]:
         mod.write_checks(checks, "/src/koyr", prs)
         check("written again when nothing changed, so it reads fresh",
               checks.stat().st_mtime > hour_ago + 3000, True)
-        mod.write_checks(checks, "/src/koyr", None)
-        check("a failed lookup leaves nothing behind", checks.exists(), False)
-        mod.write_checks(checks, "/src/koyr", None)
-        check("nor fails when there was nothing", checks.exists(), False)
 
         fake = Fake([row("koyr", "%1", project_dir="/src/koyr")], set())
         fake.prs = {"main": {"number": 12, "state": "OPEN", "draft": False,

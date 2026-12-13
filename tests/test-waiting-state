@@ -30,9 +30,11 @@ The contract they hold the change to:
 - CI is read from the pull-request data the sidebar already fetches: the
   sidebar keeps it in a file under $XDG_STATE_HOME/agent-sidebar, and
   agent-scan reads that file and runs no `gh` of its own. A file an hour
-  old, judged by its age on disk, is stale and ignored. A lookup that
-  fails leaves no stale answer behind. Either way the state falls back to
-  `done`, with nothing on stderr.
+  old, judged by its age on disk, is stale and ignored, and the state falls
+  back to `done`, with nothing on stderr. A lookup that fails keeps the last
+  answer and its age, so a session waiting on CI stays waiting (the
+  follow-up's rule, which replaced "a lookup that fails leaves no stale
+  answer behind"; tests/test-waiting-followup holds the rest of it).
 - `blocked`, `interrupted`, `limited` and `delegated` win over `waiting`.
 - `waiting` has its own colour, its own count in the sidebar's header and
   the status bar, sorts between `done` and `running`, and is not one of
@@ -754,19 +756,27 @@ async def ci_checks(results: Results) -> None:
             fresh = s.scan("--json")
             s.gh_mode.write_text(f"fail:{failure}")
             asked = len(s.gh_calls())
-            await sidebar.session(
-                lambda asked=asked: len(s.gh_calls()) > asked
-                and s.rows()[0][IN_PROGRESS]["state"] == "done", 10)
+            # The lookup, then three seconds of the sidebar's scans after it.
+            seen: list[float] = []
+
+            def looked(asked=asked, seen=seen) -> bool:
+                if not seen and len(s.gh_calls()) > asked:
+                    seen.append(time.time())
+                return bool(seen) and time.time() - seen[0] >= 3
+
+            await sidebar.session(looked, 15)
             failed = s.scan("--json")
             results.check(
                 f"point 3: gh {label}: waiting on CI before the lookup fails",
                 lambda fresh=fresh: expect(row_of(fresh, IN_PROGRESS),
                                            "waiting", CI))
+            # Rewritten for the follow-up: this said the state falls back
+            # to done, the rule a failed lookup no longer follows.
             results.check(
-                f"point 3: gh {label}: the lookup fails, the state falls "
-                "back to done without an error",
+                f"follow-up point 3: gh {label}: the lookup fails, the session "
+                "keeps waiting on CI without an error",
                 lambda failed=failed: both(
-                    expect(row_of(failed, IN_PROGRESS), "done"),
+                    expect(row_of(failed, IN_PROGRESS), "waiting", CI),
                     quiet(failed)))
 
         # The run ends: the next lookup finds every check finished.

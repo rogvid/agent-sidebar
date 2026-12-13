@@ -80,6 +80,8 @@ Fields:
 - `cwd` - the pane's working directory.
 - `state` - `blocked > interrupted > done > waiting > running > delegated > limited`. `blocked`/`interrupted`/`done` need you; `waiting`/`running`/`delegated` do not; `limited` is stopped by a usage limit until it resets (`message` says when).
   `done` is idle with nothing it started still running. `waiting` is idle while something it started still runs: background shells its footer counts, or checks in progress on its branch's open pull request, which agent-scan knows only while an agent-sidebar runs and looks up pull requests. It turns `done` when the run ends.
+  A failed lookup keeps the last answer, so a row waiting on CI stays `waiting` until a lookup succeeds or the answer is 10 minutes old, and then turns `done`.
+  In the table, the sidebar and the status bar, `waiting` is drawn orange (colour 208), or dark orange (colour 94) on a light background.
 - `waiting_on` - what a `waiting` row waits on: `2 shells`, `1 shell`, `CI`, or several joined by `, ` (`2 shells, CI`). `""` for a row in any other state.
 - `agent` and `harness` - both the harness name: `claude`, `codex`, `opencode` or `pi`.
 - `role` - only the harness's `--agent NAME` (lowercased), `""` when started without one. `opencode` without `--agent` reports `build`.

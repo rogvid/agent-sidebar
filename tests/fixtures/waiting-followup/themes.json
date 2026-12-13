@@ -1,0 +1,80 @@
+{
+  "about": [
+    "Terminal colour themes for the waiting-state follow-up's colour checks.",
+    "Each palette is copied from the theme's published source at the commit named in `source`, fetched on 13 December 2026.",
+    "`ansi` is palette entries 0 to 15 in order: black, red, green, yellow, blue, magenta, cyan, white, then the bright eight.",
+    "Entries 16 to 255 are xterm's 6x6x6 cube and grey ramp, which these terminals keep whatever the theme: `xterm_256` cites it.",
+    "`background` is the theme's default background, which text in the sidebar and the table is drawn on; `kind` says whether the theme is light or dark."
+  ],
+  "xterm_256": "https://github.com/wezterm/wezterm/blob/520c8a7daa3a112b63eb8ddf4f32c747c6f23167/term/src/color.rs#L142-L165 (RAMP6 0,5f,87,af,d7,ff; greys 08 to ee by 0a)",
+  "themes": [
+    {
+      "name": "Catppuccin Latte",
+      "kind": "light",
+      "source": "https://github.com/catppuccin/palette/blob/07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json#L3-L910 (palette v1.8.0: colors.base, colors.text, ansiColors)",
+      "background": "#eff1f5",
+      "foreground": "#4c4f69",
+      "ansi": ["#5c5f77", "#d20f39", "#40a02b", "#df8e1d", "#1e66f5", "#ea76cb", "#179299", "#acb0be", "#6c6f85", "#de293e", "#49af3d", "#eea02d", "#456eff", "#fe85d8", "#2d9fa8", "#bcc0cc"]
+    },
+    {
+      "name": "Catppuccin Mocha",
+      "kind": "dark",
+      "source": "https://github.com/catppuccin/palette/blob/07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json#L2727-L3634 (palette v1.8.0: colors.base, colors.text, ansiColors)",
+      "background": "#1e1e2e",
+      "foreground": "#cdd6f4",
+      "ansi": ["#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8", "#585b70", "#f37799", "#89d88b", "#ebd391", "#74a8fc", "#f2aede", "#6bd7ca", "#bac2de"]
+    },
+    {
+      "name": "Solarized Light",
+      "kind": "light",
+      "source": "https://github.com/altercation/solarized/blob/62f656a02f93c5190a8753159e34b385588d5ff3/README.md#L352-L369 (hex and the terminal's 16-colour index per value); background and text per mode in the rebase mixin at #L218-L232: light is base3 on base00, dark base03 on base0",
+      "background": "#fdf6e3",
+      "foreground": "#657b83",
+      "ansi": ["#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198", "#eee8d5", "#002b36", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4", "#93a1a1", "#fdf6e3"]
+    },
+    {
+      "name": "Solarized Dark",
+      "kind": "dark",
+      "source": "https://github.com/altercation/solarized/blob/62f656a02f93c5190a8753159e34b385588d5ff3/README.md#L352-L369 (hex and the terminal's 16-colour index per value); background and text per mode in the rebase mixin at #L218-L232: light is base3 on base00, dark base03 on base0",
+      "background": "#002b36",
+      "foreground": "#839496",
+      "ansi": ["#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198", "#eee8d5", "#002b36", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4", "#93a1a1", "#fdf6e3"]
+    },
+    {
+      "name": "Windows Terminal One Half Dark",
+      "kind": "dark",
+      "why": "Rogvi's Windows Terminal profiles default to it",
+      "source": "https://github.com/microsoft/terminal/blob/8ca70c978e5d08341afb62843bb20520cf04c900/src/cascadia/TerminalSettingsModel/defaults.json#L171-L192",
+      "background": "#282c34",
+      "foreground": "#dcdfe4",
+      "ansi": ["#282c34", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#dcdfe4", "#5a6374", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#dcdfe4"]
+    },
+    {
+      "name": "Windows Terminal One Half Light",
+      "kind": "light",
+      "why": "One Half Dark's light pair, shipped with Windows Terminal",
+      "source": "https://github.com/microsoft/terminal/blob/8ca70c978e5d08341afb62843bb20520cf04c900/src/cascadia/TerminalSettingsModel/defaults.json#L193-L215",
+      "background": "#fafafa",
+      "foreground": "#383a42",
+      "ansi": ["#383a42", "#e45649", "#50a14f", "#c18301", "#0184bc", "#a626a4", "#0997b3", "#fafafa", "#4f525d", "#df6c75", "#98c379", "#e4c07a", "#61afef", "#c577dd", "#56b5c1", "#ffffff"]
+    },
+    {
+      "name": "Windows Terminal Campbell",
+      "kind": "dark",
+      "why": "Windows Terminal's own default scheme",
+      "source": "https://github.com/microsoft/terminal/blob/8ca70c978e5d08341afb62843bb20520cf04c900/src/cascadia/TerminalSettingsModel/defaults.json#L105-L126",
+      "background": "#0c0c0c",
+      "foreground": "#cccccc",
+      "ansi": ["#0c0c0c", "#c50f1f", "#13a10e", "#c19c00", "#0037da", "#881798", "#3a96dd", "#cccccc", "#767676", "#e74856", "#16c60c", "#f9f1a5", "#3b78ff", "#b4009e", "#61d6d6", "#f2f2f2"]
+    },
+    {
+      "name": "WezTerm default",
+      "kind": "dark",
+      "why": "WezTerm's palette when no color_scheme is set (the dotfiles' .wezterm.lua sets Catppuccin Mocha)",
+      "source": "https://github.com/wezterm/wezterm/blob/520c8a7daa3a112b63eb8ddf4f32c747c6f23167/term/src/color.rs#L106-L167 (ansi; background = ansi black, foreground = entry 249)",
+      "background": "#000000",
+      "foreground": "#b2b2b2",
+      "ansi": ["#000000", "#cc5555", "#55cc55", "#cdcd55", "#5455cb", "#cc55cc", "#7acaca", "#cccccc", "#555555", "#ff5555", "#55ff55", "#ffff55", "#5555ff", "#ff55ff", "#55ffff", "#ffffff"]
+    }
+  ]
+}

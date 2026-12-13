@@ -38,10 +38,19 @@ background (`· 2 shells ·`); that is what `waiting` reads off the pane. CI
 is not on the pane: agent-sidebar, which looks up each project's pull
 requests every two minutes, leaves which branches have checks still in
 progress in $XDG_STATE_HOME/agent-sidebar/checks/, and agent-scan reads
-that and asks GitHub nothing itself. A lookup that failed leaves nothing
-there, and what is ten minutes old, with no sidebar left to look again, is
-not believed, so CI is only waited on while a sidebar runs. Every other
-state wins over `waiting`: a pane on a dialog is blocked whatever runs.
+that and asks GitHub nothing itself. A lookup that fails keeps the last
+answer and its age, so a session waiting on CI stays waiting through it.
+An answer ten minutes old is not believed, whether the lookups since
+failed or no sidebar is left to look again, so CI is only waited on while
+a sidebar can reach GitHub. Every other state wins over `waiting`: a pane
+on a dialog is blocked whatever runs.
+
+`waiting` is drawn orange (colour 208), and dark orange (colour 94) on a
+light background, where 208 is too pale to read. The config's
+`background` (auto, dark or light) says which; auto takes what the
+sidebar found when it started, by asking its terminal for the background
+colour (OSC 11), in $XDG_STATE_HOME/agent-sidebar/background, and dark
+when nothing was found.
 
 Usage: agent-scan [scan] [--no-color | --json | --tmux]
 
@@ -165,17 +174,31 @@ MUTED = "\033[38;5;250m"
 # are the plain ones again in most themes, white is the text colour and
 # black the background. So it takes a fixed orange from the 256-colour
 # cube, as MUTED takes its grey: the one hue that stays clear of every
-# other state's, running's blue above all, in light and dark themes alike.
+# other state's, running's blue above all.
 ORANGE = "\033[38;5;208m"
-STATE_COLOR = {
-    "blocked": YELLOW,
-    "interrupted": MAGENTA,
-    "running": BLUE,
-    "waiting": ORANGE,
-    "delegated": CYAN,
-    "done": GREEN,
-    "limited": RED,
+# No one orange reads on both a light background and a dark one. 208 has
+# a contrast of about 2.2 on Catppuccin Latte, Solarized Light and One
+# Half Light, and is nearly Latte's yellow, blocked's colour. 94 is the
+# same hue darkened: at least 5.0 on those, and 16.8 (CIEDE2000) from any
+# other state's colour (tests/test-waiting-followup measures both).
+DARK_ORANGE = "\033[38;5;94m"
+# Which background the colours are drawn for: see chosen_background().
+BACKGROUNDS = ("dark", "light")
+STATE_COLOR_BY_BACKGROUND = {
+    "dark": {
+        "blocked": YELLOW,
+        "interrupted": MAGENTA,
+        "running": BLUE,
+        "waiting": ORANGE,
+        "delegated": CYAN,
+        "done": GREEN,
+        "limited": RED,
+    },
 }
+STATE_COLOR_BY_BACKGROUND["light"] = (
+    STATE_COLOR_BY_BACKGROUND["dark"] | {"waiting": DARK_ORANGE})
+# The colours on a dark background, the default.
+STATE_COLOR = STATE_COLOR_BY_BACKGROUND["dark"]
 # Most-needed first, which is what puts `done` above the states that are
 # still moving: a finished turn is idle until you read it and say
 # something, while a waiting, running or delegated pane is asking for
@@ -1668,10 +1691,14 @@ def format_elapsed(seconds: float, floor: str | None = None) -> str:
 CHECKS_STALE = 600.0
 
 
-def checks_dir() -> Path:
+def state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser(
         "~/.local/state")
-    return Path(base) / "agent-sidebar" / "checks"
+    return Path(base) / "agent-sidebar"
+
+
+def checks_dir() -> Path:
+    return state_dir() / "checks"
 
 
 def ci_running(now: float) -> dict[str, frozenset[str]]:
@@ -1898,7 +1925,13 @@ def collect_rows(hide: Sequence[str] = (), brief: bool = False) -> list[Row]:
     return rows
 
 
-def render(rows: list[Row], color: bool) -> list[str]:
+def render(
+    rows: list[Row], color: bool, background: str = "dark",
+) -> list[str]:
+    """The table's lines; with COLOR, in the colours for BACKGROUND, "dark"
+    or "light"."""
+    colors = STATE_COLOR_BY_BACKGROUND[background]
+
     def paint(text: str, code: str) -> str:
         return f"{code}{text}{RESET}" if color else text
 
@@ -1936,7 +1969,7 @@ def render(rows: list[Row], color: bool) -> list[str]:
 
     out: list[str] = []
     for r in rows:
-        state_color = STATE_COLOR.get(r.state, MUTED)
+        state_color = colors.get(r.state, MUTED)
         # The television channel attaches to the first `session:window.pane`
         # on the row, so nothing left of the target may take that shape. git
         # forbids `:` in a branch name; a project named after a folder with
@@ -1984,32 +2017,64 @@ def render_json(rows: list[Row]) -> str:
     )
 
 
-# tmux's names for the colours STATE_COLOR uses.
-TMUX_STATE_COLOR = {
-    "blocked": "yellow",
-    "interrupted": "magenta",
-    "done": "green",
-    "waiting": "colour208",
-    "running": "blue",
-    "delegated": "cyan",
-    "limited": "red",
+# tmux's names for the colours STATE_COLOR_BY_BACKGROUND uses.
+TMUX_STATE_COLOR_BY_BACKGROUND = {
+    "dark": {
+        "blocked": "yellow",
+        "interrupted": "magenta",
+        "done": "green",
+        "waiting": "colour208",
+        "running": "blue",
+        "delegated": "cyan",
+        "limited": "red",
+    },
 }
+TMUX_STATE_COLOR_BY_BACKGROUND["light"] = (
+    TMUX_STATE_COLOR_BY_BACKGROUND["dark"] | {"waiting": "colour94"})
+TMUX_STATE_COLOR = TMUX_STATE_COLOR_BY_BACKGROUND["dark"]
 
 
-def render_tmux(rows: list[Row], broken_config: bool = False) -> str:
+# --- background ---
+
+def background_path() -> Path:
+    """Where agent-sidebar leaves the background its terminal reported."""
+    return state_dir() / "background"
+
+
+def chosen_background(settings: dict) -> str:
+    """dark or light: the background the colours are drawn for. The
+    config's `background` when it names one; with auto, what the sidebar
+    found its terminal's background to be when it started (agent-scan has
+    no terminal to ask in the status bar, and asking one costs a round trip
+    on every table); dark when nothing was found."""
+    chosen = config.get("background", settings=settings)
+    if chosen in BACKGROUNDS:
+        return chosen
+    try:
+        found = background_path().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return "dark"
+    return found if found in BACKGROUNDS else "dark"
+
+
+def render_tmux(
+    rows: list[Row], broken_config: bool = False, background: str = "dark",
+) -> str:
     """`● 1 ● 2 ` in tmux style syntax, most urgent state first, leaving out
     hidden agents.
 
     The trailing space is part of the output, so the status bar only makes
     room when there is something to show. A broken config file always is:
-    the status bar is the one place sure to be seen.
+    the status bar is the one place sure to be seen. The colours are
+    those for BACKGROUND, "dark" or "light".
     """
+    colors = TMUX_STATE_COLOR_BY_BACKGROUND[background]
     counts = Counter(r.state for r in rows if not r.hidden)
     parts = ["#[fg=red]⚠ agent-sidebar config"] if broken_config else []
     parts += [
-        f"#[fg={TMUX_STATE_COLOR[state]}]● {counts[state]}"
+        f"#[fg={colors[state]}]● {counts[state]}"
         for state in sorted(counts, key=lambda s: STATE_ORDER.get(s, 9))
-        if state in TMUX_STATE_COLOR
+        if state in colors
     ]
     return " ".join(parts) + "#[default] " if parts else ""
 
@@ -2025,7 +2090,8 @@ def cmd_scan(
     if as_tmux:
         # An empty line, not a message: the status bar shows whatever this
         # prints.
-        print(render_tmux(rows, broken_config=error is not None))
+        print(render_tmux(rows, broken_config=error is not None,
+                          background=chosen_background(settings)))
         return 0
     if as_json:
         # Always a list, even an empty one: a consumer polling this wants
@@ -2036,7 +2102,8 @@ def cmd_scan(
         # stderr so consumers parsing stdout see an empty list, not a row.
         print("no agents running in tmux", file=sys.stderr)
         return 0
-    for line in render(rows, color):
+    background = chosen_background(settings) if color else "dark"
+    for line in render(rows, color, background):
         print(line)
     return 0
 

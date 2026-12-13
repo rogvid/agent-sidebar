@@ -1,0 +1,592 @@
+#!/usr/bin/env -S uv run --script
+# vim: set ft=python:
+# -*- mode: python -*-
+# language: python
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#   "psutil==7.2.2",
+#   "textual==8.2.8",
+# ]
+# ///
+"""Checks for the background the state colours are drawn for, and for the
+sidebar keeping its pull requests through a failed lookup.
+
+`waiting` is orange (colour 208) on a dark background and dark orange
+(colour 94) on a light one. The sidebar asks its terminal for the
+background colour (OSC 11) when it starts, and leaves what it found where
+agent-scan reads it for its table and the status bar; the config's
+`background` overrides both. These checks hold:
+
+- the answer is read right, from every theme in the follow-up's fixture;
+- the question, asked of a real terminal (a pty), comes back with the
+  answer, does not wait when the terminal knows no OSC 11, and leaves the
+  terminal as it was;
+- end to end, a pane on a throwaway tmux server, attached from a terminal
+  with Catppuccin Latte's or Mocha's background, finds that background
+  and leaves it for agent-scan;
+- what beats what: the config, then the sidebar's answer, then dark;
+- agent-scan's table and status bar, and the sidebar, draw in the chosen
+  background's colours;
+- a failed lookup keeps the pull requests the sidebar shows.
+
+Run: tests/test-background     (or `mise run test`)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import pty
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+AGENT_SCAN = REPO / "bin" / "agent-scan"
+AGENT_SIDEBAR = REPO / "bin" / "agent-sidebar"
+THEMES = json.loads(
+    (REPO / "tests" / "fixtures" / "waiting-followup" / "themes.json")
+    .read_text())["themes"]
+LATTE = next(t for t in THEMES if t["name"] == "Catppuccin Latte")
+MOCHA = next(t for t in THEMES if t["name"] == "Catppuccin Mocha")
+
+
+def load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+class Results:
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, name: str, test: Callable[[], tuple[bool, str]]) -> None:
+        """Run one check; one that raises fails with what it raised, and the
+        rest still run."""
+        try:
+            ok, detail = test()
+        except Exception as error:  # noqa: BLE001 - every failure is reported
+            ok, detail = False, f"raised {type(error).__name__}: {error}"
+        self.passed += ok
+        self.failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'}  {name:72} {'' if ok else detail}")
+
+
+def osc11(background: str, digits: int = 4) -> bytes:
+    """A terminal's answer to OSC 11 for BACKGROUND (#rrggbb), with DIGITS
+    hex digits a channel, as xterm writes it."""
+    channels = [int(background[i:i + 2], 16) for i in (1, 3, 5)]
+    scaled = [round(c / 255 * (16 ** digits - 1)) for c in channels]
+    return ("\033]11;rgb:" + "/".join(f"{c:0{digits}x}" for c in scaled)
+            + "\033\\").encode()
+
+
+DA1 = b"\033[?62;22c"
+
+
+# --- reading the answer --------------------------------------------------
+
+ANSWER_CASES = (
+    ("xterm's four digits, light", b"\033]11;rgb:ffff/ffff/ffff\033\\",
+     "light"),
+    ("xterm's four digits, dark", b"\033]11;rgb:0000/0000/0000\033\\", "dark"),
+    ("two digits", b"\033]11;rgb:ee/f1/f5\033\\", "light"),
+    ("one digit", b"\033]11;rgb:1/1/2\a", "dark"),
+    ("ended by BEL", b"\033]11;rgb:fdfd/f6f6/e3e3\a", "light"),
+    ("rgba, as some terminals answer", b"\033]11;rgba:1e1e/1e1e/2e2e/ffff\a",
+     "dark"),
+    ("upper case digits", b"\033]11;rgb:FAFA/FAFA/FAFA\033\\", "light"),
+    ("in among DA1's answer", DA1 + b"\033]11;rgb:28/2c/34\033\\", "dark"),
+    ("mid-grey, a shade darker than the middle", b"\033]11;rgb:75/75/75\a",
+     "dark"),
+    ("mid-grey, a shade lighter than the middle", b"\033]11;rgb:77/77/77\a",
+     "light"),
+    ("only DA1: the terminal knows no OSC 11", DA1, None),
+    ("nothing", b"", None),
+    ("a colour by name, not rgb:", b"\033]11;white\a", None),
+)
+
+
+def answer_checks(results: Results) -> None:
+    for name, answer, want in ANSWER_CASES:
+        results.check(f"answer: {name}", lambda answer=answer, want=want: (
+            (got := SIDEBAR.background_of(answer)) == want,
+            f"want {want}; got {got}"))
+
+    def themes() -> tuple[bool, str]:
+        wrong = [f"{t['name']}: {got}" for t in THEMES for digits in (2, 4)
+                 if (got := SIDEBAR.background_of(osc11(t["background"],
+                                                        digits))) != t["kind"]]
+        return not wrong, f"read wrong: {wrong}"
+
+    results.check("answer: every theme in the fixture reads as its kind", themes)
+
+
+# --- asking a terminal ---------------------------------------------------
+
+@contextlib.contextmanager
+def terminal(answers: bytes | None) -> Iterator[tuple[str, int]]:
+    """A pty whose terminal end answers the background question with
+    ANSWERS (None: says nothing). Yields the pty's name and its fd."""
+    main, side = pty.openpty()
+    heard = bytearray()
+    stop = threading.Event()
+
+    def answer() -> None:
+        while not stop.is_set():
+            if not select.select([main], [], [], 0.05)[0]:
+                continue
+            try:
+                heard.extend(os.read(main, 256))
+            except OSError:
+                return
+            if answers is not None and heard.endswith(b"\033[c"):
+                os.write(main, answers)
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    try:
+        yield os.ttyname(side), side
+    finally:
+        stop.set()
+        thread.join()
+        os.close(side)
+        os.close(main)
+
+
+def ask(answers: bytes | None, timeout: float = 1.0
+        ) -> tuple[str | None, float, list, list]:
+    """What ask_background makes of a terminal that answers ANSWERS: the
+    background, the seconds it took, and the terminal's modes before and
+    after."""
+    with terminal(answers) as (name, fd):
+        before = termios.tcgetattr(fd)
+        start = time.monotonic()
+        got = SIDEBAR.ask_background(name, timeout)
+        took = time.monotonic() - start
+        after = termios.tcgetattr(fd)
+    return got, took, before, after
+
+
+def ask_checks(results: Results) -> None:
+    def light() -> tuple[bool, str]:
+        got, took, before, after = ask(osc11(LATTE["background"]) + DA1)
+        return (got == "light" and took < 0.5 and before == after,
+                f"want light, fast, the terminal's modes as they were; got "
+                f"{got} in {took:.2f}s, modes kept={before == after}")
+
+    def dark() -> tuple[bool, str]:
+        got, took, _, _ = ask(osc11(MOCHA["background"]) + DA1)
+        return got == "dark", f"want dark; got {got} in {took:.2f}s"
+
+    def no_osc11() -> tuple[bool, str]:
+        got, took, before, after = ask(DA1, timeout=3.0)
+        return (got is None and took < 0.5 and before == after,
+                f"want nothing, without waiting out the 3s timeout; got "
+                f"{got} in {took:.2f}s, modes kept={before == after}")
+
+    def silent() -> tuple[bool, str]:
+        got, took, before, after = ask(None, timeout=0.3)
+        return (got is None and 0.3 <= took < 1.0 and before == after,
+                f"want nothing after the 0.3s timeout; got {got} in "
+                f"{took:.2f}s, modes kept={before == after}")
+
+    def no_terminal() -> tuple[bool, str]:
+        got = SIDEBAR.ask_background("/nonexistent/tty")
+        return got is None, f"want nothing; got {got}"
+
+    results.check("ask: a terminal on Catppuccin Latte says light", light)
+    results.check("ask: a terminal on Catppuccin Mocha says dark", dark)
+    results.check("ask: a terminal with no OSC 11 is not waited on", no_osc11)
+    results.check("ask: a terminal that says nothing is waited on until the "
+                  "timeout", silent)
+    results.check("ask: no terminal at all is no answer", no_terminal)
+
+
+# --- end to end, through tmux --------------------------------------------
+
+PROBE = """\
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("agent_sidebar", sys.argv[1])
+spec = importlib.util.spec_from_loader("agent_sidebar", loader)
+module = importlib.util.module_from_spec(spec)
+sys.modules["agent_sidebar"] = module
+loader.exec_module(module)
+path = module.background_path(module.state_path())
+print(module.choose_background(path))
+"""
+
+
+def through_tmux(background: str | None) -> tuple[str, str | None]:
+    """A throwaway tmux server, attached from a terminal (a pty) whose
+    background is BACKGROUND (None: one that knows no OSC 11). A pane on it
+    runs the sidebar's choose_background. What it chose, and what it left
+    for agent-scan."""
+    root = Path(tempfile.mkdtemp())
+    out, probe = root / "chose", root / "probe.py"
+    probe.write_text(PROBE)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("TMUX", "AGENT_SIDEBAR_"))}
+    env |= {"TERM": "xterm-256color", "XDG_STATE_HOME": str(root / "state"),
+            "XDG_CONFIG_HOME": str(root / "config")}
+    socket = f"test-background-{os.getpid()}"
+    command = (f"{sys.executable} {probe} {AGENT_SIDEBAR} > {out}.partial "
+               f"2>&1; mv {out}.partial {out}; sleep 30")
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe("tmux", ["tmux", "-L", socket, "-f", "/dev/null",
+                            "new-session", "-x", "80", "-y", "24", command],
+                   env)
+    try:
+        heard = b""
+        deadline = time.time() + 20
+        while time.time() < deadline and not out.exists():
+            if not select.select([fd], [], [], 0.1)[0]:
+                continue
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            heard += data
+            # tmux asks the terminal it is attached from what it is, and
+            # for its colours; answer as a real terminal does.
+            if b"\033[c" in data:
+                os.write(fd, DA1)
+            if background and b"\033]11;?" in data:
+                os.write(fd, osc11(background))
+    finally:
+        subprocess.run(["tmux", "-L", socket, "kill-server"],
+                       capture_output=True, env=env)
+        os.close(fd)
+        os.waitpid(pid, 0)
+    chose = out.read_text().strip() if out.exists() else "<no answer>"
+    left = root / "state" / "agent-sidebar" / "background"
+    found = left.read_text().strip() if left.exists() else None
+    shutil.rmtree(root, ignore_errors=True)
+    return chose, found
+
+
+def tmux_checks(results: Results) -> None:
+    def case(background: str | None, want: str, want_left: str | None
+             ) -> Callable[[], tuple[bool, str]]:
+        def check() -> tuple[bool, str]:
+            chose, left = through_tmux(background)
+            return (chose == want and left == want_left,
+                    f"want {want}, {want_left!r} left for agent-scan; got "
+                    f"{chose!r}, {left!r}")
+        return check
+
+    results.check("tmux: a pane under a Catppuccin Latte terminal draws for "
+                  "light", case(LATTE["background"], "light", "light"))
+    results.check("tmux: a pane under a Catppuccin Mocha terminal draws for "
+                  "dark", case(MOCHA["background"], "dark", "dark"))
+    results.check("tmux: under a terminal with no OSC 11, dark, and nothing "
+                  "left", case(None, "dark", None))
+
+
+# --- what beats what -----------------------------------------------------
+
+@contextlib.contextmanager
+def setting(config: str | None = None, env: str | None = None,
+            found: str | None = None) -> Iterator[Path]:
+    """The config file saying CONFIG, AGENT_SIDEBAR_BACKGROUND saying ENV,
+    and the sidebar's answer FOUND left for agent-scan; yields where that
+    answer is."""
+    saved = {k: os.environ.get(k) for k in
+             ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "AGENT_SIDEBAR_BACKGROUND")}
+    root = Path(tempfile.mkdtemp())
+    os.environ["XDG_CONFIG_HOME"] = str(root / "config")
+    os.environ["XDG_STATE_HOME"] = str(root / "state")
+    os.environ.pop("AGENT_SIDEBAR_BACKGROUND", None)
+    if env is not None:
+        os.environ["AGENT_SIDEBAR_BACKGROUND"] = env
+    if config is not None:
+        (root / "config" / "agent-sidebar").mkdir(parents=True)
+        (root / "config" / "agent-sidebar" / "config.toml").write_text(
+            f'background = "{config}"\n')
+    left = root / "state" / "agent-sidebar" / "background"
+    if found is not None:
+        left.parent.mkdir(parents=True)
+        left.write_text(found + "\n")
+    try:
+        yield left
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def never() -> str | None:
+    raise AssertionError("asked the terminal")
+
+
+# (name, config, variable, the sidebar's answer, agent-scan's choice)
+SCAN_CASES = (
+    ("nothing set or found: dark", None, None, None, "dark"),
+    ("the sidebar found light", None, None, "light", "light"),
+    ("the sidebar found dark", None, None, "dark", "dark"),
+    ("auto in the config: the sidebar's answer", "auto", None, "light",
+     "light"),
+    ("the config's dark beats the sidebar's light", "dark", None, "light",
+     "dark"),
+    ("the config's light with nothing found", "light", None, None, "light"),
+    ("the variable beats the config", "dark", "light", None, "light"),
+    ("a variable that names no background is not used", "dark", "blue",
+     "light", "dark"),
+    ("an answer that names no background is dark", None, None, "beige",
+     "dark"),
+)
+
+
+def precedence_checks(results: Results) -> None:
+    for name, config, env, found, want in SCAN_CASES:
+        def check(config=config, env=env, found=found, want=want):
+            with setting(config, env, found):
+                settings, error = SCAN.config.load()
+                got = SCAN.chosen_background(settings)
+            return got == want and error is None, (
+                f"want {want}; got {got}, config error {error}")
+        results.check(f"agent-scan: {name}", check)
+
+    def configured() -> tuple[bool, str]:
+        with setting(config="light", found="dark") as left:
+            got = SIDEBAR.choose_background(left, never)
+            kept = left.read_text().strip()
+        return (got == "light" and kept == "dark",
+                f"want light without asking, the old answer untouched; got "
+                f"{got}, left {kept!r}")
+
+    def asked() -> tuple[bool, str]:
+        with setting() as left:
+            got = SIDEBAR.choose_background(left, lambda: "light")
+            kept = left.read_text().strip() if left.exists() else None
+        return (got == "light" and kept == "light",
+                f"want light, and light left for agent-scan; got {got}, "
+                f"{kept!r}")
+
+    def unanswered() -> tuple[bool, str]:
+        with setting(found="light") as left:
+            got = SIDEBAR.choose_background(left, lambda: None)
+            gone = not left.exists()
+        return (got == "dark" and gone,
+                f"want dark, and the older answer gone; got {got}, "
+                f"gone={gone}")
+
+    results.check("sidebar: a background in the config is used, the terminal "
+                  "not asked", configured)
+    results.check("sidebar: with auto, the terminal's answer is used and left "
+                  "for agent-scan", asked)
+    results.check("sidebar: with no answer, dark, and an older answer is not "
+                  "left behind", unanswered)
+
+    def config_file(text: str) -> tuple[dict, str | None]:
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "config.toml"
+            file.write_text(text)
+            return SCAN.config.load(file)
+
+    def accepted() -> tuple[bool, str]:
+        got = [config_file(f'background = "{v}"\n')
+               for v in ("auto", "dark", "light")]
+        return (all(error is None for _, error in got),
+                f"want auto, dark and light accepted; got {got}")
+
+    def refused() -> tuple[bool, str]:
+        settings, error = config_file('background = "blue"\n')
+        return (settings == {} and error is not None
+                and "auto, dark, light" in error,
+                f"want the file refused, naming the choices; got {error}")
+
+    results.check("config: background takes auto, dark and light", accepted)
+    results.check("config: any other background breaks the file, naming the "
+                  "choices", refused)
+
+
+# --- drawing -------------------------------------------------------------
+
+def scan_row(state: str):
+    return SCAN.Row(
+        state=state, project="koyr", branch="main", target="s:1.0",
+        pane_id="%1", cwd="/tmp/koyr", agent="claude", context="10.0k",
+        duration="5m", since=300.0, block="1h", weekly="-", age="2h",
+        message="hello", flag=" ")
+
+
+def scan_output(found: str | None, **flags: bool) -> str:
+    """agent-scan's output for one waiting agent, with the sidebar's answer
+    FOUND; FLAGS are cmd_scan's."""
+    rows = [scan_row("waiting"), scan_row("blocked")]
+    collect, SCAN.collect_rows = SCAN.collect_rows, lambda *a, **k: rows
+    out = io.StringIO()
+    try:
+        with setting(found=found), contextlib.redirect_stdout(out):
+            SCAN.cmd_scan(**flags)
+    finally:
+        SCAN.collect_rows = collect
+    return out.getvalue()
+
+
+def styled(renderable) -> str:
+    from rich.console import Console
+    console = Console(file=io.StringIO(), width=34, color_system="256",
+                      force_terminal=True)
+    console.print(renderable)
+    return console.file.getvalue()
+
+
+def sidebar_row(state: str) -> dict:
+    return dict(
+        state=state, project="koyr", branch="main", target="s:1.0",
+        pane_id="%1", cwd="/src/koyr", agent="claude", context="10.0k",
+        context_level="ok", duration="5m", since=300.0, block="1h",
+        weekly="-", age="2h", message="-", flag=" ", waiting_on="CI")
+
+
+def drawing_checks(results: Results) -> None:
+    def status_bar(found: str | None, want: str):
+        def check() -> tuple[bool, str]:
+            got = scan_output(found, color=True, as_tmux=True)
+            return (f"#[fg={want}]● 1" in got and "#[fg=yellow]● 1" in got,
+                    f"want waiting in {want}, blocked in yellow; got {got!r}")
+        return check
+
+    def table(found: str | None, want: str):
+        def check() -> tuple[bool, str]:
+            got = scan_output(found, color=True)
+            line = next(x for x in got.splitlines() if "waiting" in x)
+            return (want in line,
+                    f"want {want!r} on the waiting row; got {line!r}")
+        return check
+
+    def plain() -> tuple[bool, str]:
+        got = scan_output("light", color=False)
+        return "\033[" not in got, f"want no colour; got {got!r}"
+
+    results.check("draw: the status bar, light: waiting in colour94",
+                  status_bar("light", "colour94"))
+    results.check("draw: the status bar, dark: waiting in colour208",
+                  status_bar("dark", "colour208"))
+    results.check("draw: agent-scan's table, light: waiting in colour 94",
+                  table("light", "\033[38;5;94m"))
+    results.check("draw: agent-scan's table, nothing found: colour 208",
+                  table(None, "\033[38;5;208m"))
+    results.check("draw: agent-scan --no-color stays without colour", plain)
+
+    def sidebar(background: str, entry: int):
+        def check() -> tuple[bool, str]:
+            SIDEBAR.use_background(background)
+            try:
+                row = styled(SIDEBAR.agent_prompt(sidebar_row("waiting"),
+                                                  here=False))
+                header = SIDEBAR.summary([sidebar_row("waiting")])
+            finally:
+                SIDEBAR.use_background("dark")
+            styles = [str(span.style) for span in header.spans]
+            want = f"\033[38;5;{entry}m"
+            return (want in row and styles == [f"color({entry})"],
+                    f"want {want!r} in the row and color({entry}) in the "
+                    f"header; got {row!r}, {styles}")
+        return check
+
+    results.check("draw: the sidebar, light: waiting in colour 94",
+                  sidebar("light", 94))
+    results.check("draw: the sidebar, dark: waiting in colour 208",
+                  sidebar("dark", 208))
+
+# --- the sidebar's pull requests through a failed lookup -----------------
+
+class Holder:
+    """What fetch_pull_requests reads and writes of the sidebar."""
+
+    def __init__(self, answers: list, state: Path) -> None:
+        self._answers = answers
+        self._prs: dict = {}
+        self._state = state
+
+    async def _pull_requests(self, cwd: str):
+        return self._answers.pop(0)
+
+    def show_rows(self) -> None:
+        pass
+
+
+def pull_request_checks(results: Results) -> None:
+    pr = {"feat/x": {"number": 12, "state": "OPEN", "draft": False,
+                     "checks_running": True}}
+
+    def lookups(*answers) -> list[dict | None]:
+        with tempfile.TemporaryDirectory() as tmp:
+            holder = Holder(list(answers), Path(tmp) / "state.json")
+            seen = []
+            for _ in answers:
+                asyncio.run(SIDEBAR.AgentSidebar.fetch_pull_requests(
+                    holder, "/src/koyr", "/src/koyr"))
+                seen.append(holder._prs.get("/src/koyr"))
+            return seen
+
+    def kept() -> tuple[bool, str]:
+        seen = lookups(pr, None, {})
+        return (seen == [pr, pr, {}],
+                f"want #12 kept through the failure, then gone once a lookup "
+                f"says so; got {seen}")
+
+    def never_seen() -> tuple[bool, str]:
+        seen = lookups(None, None)
+        return seen == [{}, {}], f"want no pull requests; got {seen}"
+
+    results.check("sidebar: a failed lookup keeps the pull requests shown",
+                  kept)
+    results.check("sidebar: a project gh never saw shows none", never_seen)
+
+
+# --- main ----------------------------------------------------------------
+
+SCAN = None
+SIDEBAR = None
+
+
+def main() -> int:
+    global SCAN, SIDEBAR
+    os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
+    os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp()
+    for var in [v for v in os.environ
+                if v.startswith(("GIT_", "AGENT_SIDEBAR_"))]:
+        del os.environ[var]
+    SCAN = load("agent_scan", AGENT_SCAN)
+    SIDEBAR = load("agent_sidebar", AGENT_SIDEBAR)
+    results = Results()
+    answer_checks(results)
+    ask_checks(results)
+    tmux_checks(results)
+    precedence_checks(results)
+    drawing_checks(results)
+    pull_request_checks(results)
+    total = results.passed + results.failed
+    print(f"\n{results.passed}/{total} passed")
+    return 1 if results.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

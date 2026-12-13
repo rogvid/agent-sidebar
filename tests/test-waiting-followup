@@ -1,0 +1,760 @@
+#!/usr/bin/env -S uv run --script
+# vim: set ft=python:
+# -*- mode: python -*-
+# language: python
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#   "psutil==7.2.2",
+#   "textual==8.2.8",
+# ]
+# ///
+"""Acceptance checks for the waiting state's follow-up, written before it.
+
+The check of agent-sidebar PR #16 left two points, and Hugin decided both
+on quality on 13 December 2026:
+- colour 208 for `waiting` has a contrast of 2.1 to 2.3 on light themes,
+  and is nearly `blocked`'s colour on Catppuccin Latte;
+- a failed `gh` lookup deletes the stored CI data, so a session waiting on
+  CI shows `done` and raises a false alert for about two minutes.
+
+These are the check author's tests for TRIAL checks-first, change 2. The
+maker builds until they pass and does not edit this file. Every check is
+named after the acceptance point it proves (`follow-up point N: ...`).
+
+The contract they hold the change to:
+
+- Point 1: waiting's colour has a WCAG contrast of at least 4.5 against the
+  background of every theme in fixtures/waiting-followup/themes.json, in
+  the sidebar, in agent-scan's table and in the status bar. Colours are
+  read from the tables the code draws with (agent-sidebar's STATE_COLOR,
+  agent-scan's STATE_COLOR and TMUX_STATE_COLOR) and resolved against each
+  theme's real palette. No one colour can reach 4.5 on Catppuccin Latte's
+  background and on Mocha's (it would need a relative luminance at most
+  0.156 for the one and at least 0.238 for the other), so a module may keep
+  a table per background as `<TABLE>_BY_BACKGROUND = {"light": {...},
+  "dark": {...}}`; a light theme is then checked against the "light"
+  table, a dark one against "dark". Without one, the single table is held
+  to every theme. How the sidebar tells which background it is on is the
+  maker's, and not tested here.
+- Point 2: on every theme, waiting's colour is at least DISTINCT (CIEDE2000)
+  from every other state's colour, and never the same palette entry as
+  `blocked`'s.
+- Point 3: a failed lookup keeps the last stored CI data and its age: a
+  session waiting on CI stays waiting, with no alert, until a lookup
+  succeeds or the data is 10 minutes old. As in the first change's tests,
+  the data's age is the age on disk of the files the sidebar keeps under
+  $XDG_STATE_HOME/agent-sidebar.
+- Point 4: once the data is 10 minutes old with no successful lookup, the
+  session is what it would be without CI data, with nothing on stderr and
+  no slower than a scan with no CI data at all.
+- Point 5: the README, the agent-sidebar skill and `agent-scan --help` say
+  what a failed lookup does, and name waiting's colour.
+
+The panes, the throwaway tmux server, the stand-in harnesses and the gh
+stand-in are tests/test-waiting-state's, loaded from it, so both files
+build panes one way. Its real screens and real gh answers are used here.
+
+Run: tests/test-waiting-followup     (or `mise run test`)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+AGENT_SCAN = REPO / "bin" / "agent-scan"
+AGENT_SIDEBAR = REPO / "bin" / "agent-sidebar"
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "waiting-followup"
+
+
+def load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+# The first change's tests: their Server, Sidebar, screens, gh answers and
+# checking helpers. Its own checks run from its main(), which is not called.
+WS = load("waiting_state_checks",
+          Path(__file__).resolve().parent / "test-waiting-state")
+
+
+# --- colours -------------------------------------------------------------
+
+THEMES = json.loads((FIXTURES / "themes.json").read_text())["themes"]
+
+# How far apart, in CIEDE2000, waiting's colour must be from every other
+# state's. The nearest two of the six other states' colours on the themes
+# in the fixture are Catppuccin Mocha's red and magenta at 15.2 (limited and
+# interrupted), on the theme Rogvi's WezTerm config sets: waiting may be no
+# nearer to any state than that. Colour 208 is 7.8 from blocked on Latte.
+DISTINCT = 15.0
+# WCAG 2's minimum contrast for normal text (success criterion 1.4.3).
+CONTRAST = 4.5
+
+ANSI_NAMES = ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
+              "white")
+RAMP = (0x00, 0x5F, 0x87, 0xAF, 0xD7, 0xFF)
+
+
+def hex_rgb(value: str) -> tuple[int, int, int]:
+    value = value.lstrip("#")
+    return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+def entry_rgb(theme: dict, n: int) -> tuple[int, int, int]:
+    """Palette entry N as THEME draws it: its own 16, then xterm's cube and
+    grey ramp (the fixture's `xterm_256` cites where)."""
+    if n < 16:
+        return hex_rgb(theme["ansi"][n])
+    if n >= 232:
+        grey = 8 + 10 * (n - 232)
+        return grey, grey, grey
+    n -= 16
+    return RAMP[n // 36], RAMP[n // 6 % 6], RAMP[n % 6]
+
+
+# A colour as the code names it: ("entry", n) for a palette entry, which
+# each theme draws its own way, or ("rgb", "#rrggbb"), drawn as is. None is
+# the terminal's default foreground, which is no colour of its own.
+Spec = tuple[str, int | str] | None
+
+
+def rich_spec(style: str) -> Spec:
+    """agent-sidebar's colours are Rich style strings."""
+    from rich.color import ColorType
+    from rich.style import Style
+    color = Style.parse(style).color
+    if color is None or color.type == ColorType.DEFAULT:
+        return None
+    if color.type in (ColorType.STANDARD, ColorType.EIGHT_BIT):
+        return "entry", color.number
+    r, g, b = color.get_truecolor()
+    return "rgb", f"#{r:02x}{g:02x}{b:02x}"
+
+
+def sgr_spec(escape: str) -> Spec:
+    """agent-scan's table colours are SGR escapes; the last foreground in
+    them is the one drawn."""
+    spec: Spec = None
+    for params in re.findall(r"\x1b\[([\d;]*)m", escape):
+        codes = [int(p) for p in params.split(";") if p] or [0]
+        i = 0
+        while i < len(codes):
+            code = codes[i]
+            if 30 <= code <= 37:
+                spec = "entry", code - 30
+            elif 90 <= code <= 97:
+                spec = "entry", code - 90 + 8
+            elif code == 38 and codes[i + 1:i + 2] == [5]:
+                spec = "entry", codes[i + 2]
+                i += 2
+            elif code == 38 and codes[i + 1:i + 2] == [2]:
+                r, g, b = codes[i + 2:i + 5]
+                spec = "rgb", f"#{r:02x}{g:02x}{b:02x}"
+                i += 4
+            elif code in (0, 39):
+                spec = None
+            i += 1
+    return spec
+
+
+def tmux_spec(name: str) -> Spec:
+    """The status bar's colours are tmux colour names."""
+    name = name.strip().lower()
+    if name in ANSI_NAMES:
+        return "entry", ANSI_NAMES.index(name)
+    if name.startswith("bright") and name[6:] in ANSI_NAMES:
+        return "entry", 8 + ANSI_NAMES.index(name[6:])
+    if m := re.fullmatch(r"colou?r(\d+)", name):
+        return "entry", int(m.group(1))
+    if re.fullmatch(r"#[0-9a-f]{6}", name):
+        return "rgb", name
+    return None
+
+
+def spec_rgb(spec: Spec, theme: dict) -> tuple[int, int, int] | None:
+    if spec is None:
+        return None
+    kind, value = spec
+    return entry_rgb(theme, value) if kind == "entry" else hex_rgb(value)
+
+
+def show(spec: Spec, theme: dict) -> str:
+    if spec is None:
+        return "the default colour"
+    rgb = "#%02x%02x%02x" % spec_rgb(spec, theme)
+    return f"entry {spec[1]} {rgb}" if spec[0] == "entry" else rgb
+
+
+def linear(c: int) -> float:
+    c /= 255
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def luminance(rgb: tuple[int, int, int]) -> float:
+    r, g, b = map(linear, rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    """WCAG 2's contrast ratio."""
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def lab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+    """CIE L*a*b* of an sRGB colour, D65 white."""
+    r, g, b = map(linear, rgb)
+    x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883
+
+    def f(t: float) -> float:
+        return t ** (1 / 3) if t > 216 / 24389 else (24389 / 27 * t + 16) / 116
+
+    fx, fy, fz = f(x), f(y), f(z)
+    return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
+
+
+def delta_e(c1: tuple[int, int, int], c2: tuple[int, int, int]) -> float:
+    """How far apart two sRGB colours look, in CIEDE2000."""
+    return ciede2000(lab(c1), lab(c2))
+
+
+def ciede2000(lab1: tuple[float, float, float],
+              lab2: tuple[float, float, float]) -> float:
+    """CIEDE2000 colour difference of two L*a*b* colours (Sharma, Wu and
+    Dalal, 2005)."""
+    l1, a1, b1 = lab1
+    l2, a2, b2 = lab2
+    cbar = (math.hypot(a1, b1) + math.hypot(a2, b2)) / 2
+    g = 0.5 * (1 - math.sqrt(cbar ** 7 / (cbar ** 7 + 25 ** 7)))
+    a1p, a2p = (1 + g) * a1, (1 + g) * a2
+    c1p, c2p = math.hypot(a1p, b1), math.hypot(a2p, b2)
+    h1p = math.degrees(math.atan2(b1, a1p)) % 360
+    h2p = math.degrees(math.atan2(b2, a2p)) % 360
+    dl, dc = l2 - l1, c2p - c1p
+    if c1p * c2p == 0:
+        dh = 0.0
+    else:
+        dh = h2p - h1p
+        if dh > 180:
+            dh -= 360
+        elif dh < -180:
+            dh += 360
+    dhh = 2 * math.sqrt(c1p * c2p) * math.sin(math.radians(dh / 2))
+    lbar, cbarp = (l1 + l2) / 2, (c1p + c2p) / 2
+    if c1p * c2p == 0:
+        hbar = h1p + h2p
+    elif abs(h1p - h2p) <= 180:
+        hbar = (h1p + h2p) / 2
+    elif h1p + h2p < 360:
+        hbar = (h1p + h2p + 360) / 2
+    else:
+        hbar = (h1p + h2p - 360) / 2
+    t = (1 - 0.17 * math.cos(math.radians(hbar - 30))
+         + 0.24 * math.cos(math.radians(2 * hbar))
+         + 0.32 * math.cos(math.radians(3 * hbar + 6))
+         - 0.20 * math.cos(math.radians(4 * hbar - 63)))
+    dtheta = 30 * math.exp(-(((hbar - 275) / 25) ** 2))
+    rc = 2 * math.sqrt(cbarp ** 7 / (cbarp ** 7 + 25 ** 7))
+    sl = 1 + 0.015 * (lbar - 50) ** 2 / math.sqrt(20 + (lbar - 50) ** 2)
+    sc = 1 + 0.045 * cbarp
+    sh = 1 + 0.015 * cbarp * t
+    rt = -math.sin(math.radians(2 * dtheta)) * rc
+    return math.sqrt((dl / sl) ** 2 + (dc / sc) ** 2 + (dhh / sh) ** 2
+                     + rt * (dc / sc) * (dhh / sh))
+
+
+def check_fixture() -> None:
+    """The fixture says what it is: every theme has 16 colours, and its kind
+    agrees with its background (a light one is lighter than mid-grey)."""
+    assert {t["kind"] for t in THEMES} == {"light", "dark"}, "light and dark"
+    for theme in THEMES:
+        assert len(theme["ansi"]) == 16, theme["name"]
+        light = luminance(hex_rgb(theme["background"])) > 0.18
+        assert light == (theme["kind"] == "light"), theme["name"]
+    # The formulas the checks rest on, against known values: black on
+    # white is WCAG's 21, and the first pair of Sharma, Wu and Dalal's
+    # CIEDE2000 test data is 2.0425 apart.
+    assert round(contrast((0, 0, 0), (255, 255, 255)), 2) == 21.0
+    assert abs(ciede2000((50, 2.6772, -79.7751), (50, 0, -82.7485))
+               - 2.0425) < 1e-4
+
+
+# Each place waiting is drawn: the module, its table's name, and how its
+# colours are written.
+SURFACES = (
+    ("the sidebar", "SIDEBAR", "STATE_COLOR", rich_spec),
+    ("agent-scan's table", "SCAN", "STATE_COLOR", sgr_spec),
+    ("the status bar", "SCAN", "TMUX_STATE_COLOR", tmux_spec),
+)
+
+
+def colour_table(module, name: str, kind: str) -> dict[str, str]:
+    """The colours MODULE draws states in on a KIND ("light" or "dark")
+    background."""
+    by_background = getattr(module, f"{name}_BY_BACKGROUND", None)
+    if by_background is None:
+        return getattr(module, name)
+    return by_background[kind]
+
+
+def specs(module, name: str, parse, kind: str) -> dict[str, Spec]:
+    return {state: parse(value)
+            for state, value in colour_table(module, name, kind).items()}
+
+
+def contrast_check(module, name: str, parse) -> tuple[bool, str]:
+    low = []
+    for theme in THEMES:
+        spec = specs(module, name, parse, theme["kind"]).get("waiting")
+        bg = hex_rgb(theme["background"])
+        rgb = spec_rgb(spec, theme)
+        ratio = contrast(rgb, bg) if rgb else 0.0
+        if ratio < CONTRAST:
+            low.append(f"{theme['name']} {ratio:.2f} ({show(spec, theme)} "
+                       f"on {theme['background']})")
+    return not low, (f"want contrast >= {CONTRAST} on every theme; below it "
+                     f"on: {'; '.join(low)}")
+
+
+def distinct_check(module, name: str, parse) -> tuple[bool, str]:
+    near = []
+    for theme in THEMES:
+        table = specs(module, name, parse, theme["kind"])
+        mine = table.get("waiting")
+        rgb = spec_rgb(mine, theme)
+        if rgb is None:
+            near.append(f"{theme['name']}: waiting has {show(mine, theme)}")
+            continue
+        if mine == table.get("blocked"):
+            near.append(f"{theme['name']}: waiting is blocked's palette entry "
+                        f"({show(mine, theme)})")
+        for state, spec in table.items():
+            other = spec_rgb(spec, theme)
+            if state == "waiting" or other is None:
+                continue
+            gap = delta_e(rgb, other)
+            if gap < DISTINCT:
+                near.append(f"{theme['name']}: {gap:.1f} from {state} "
+                            f"({show(mine, theme)} vs {show(spec, theme)})")
+    return not near, (f"want waiting at least {DISTINCT} (CIEDE2000) from "
+                      f"every other state; too near: {'; '.join(near)}")
+
+
+def colour_checks(results) -> None:
+    check_fixture()
+    names = ", ".join(t["name"] for t in THEMES)
+    print(f"themes: {names}")
+    for where, module, table, parse in SURFACES:
+        mod = globals()[module]
+        results.check(
+            f"follow-up point 1: waiting reads at contrast {CONTRAST} on every "
+            f"theme, light and dark, in {where}",
+            lambda mod=mod, table=table, parse=parse:
+                contrast_check(mod, table, parse))
+    for where, module, table, parse in SURFACES:
+        mod = globals()[module]
+        results.check(
+            f"follow-up point 2: waiting is distinct from every other state "
+            f"on every theme, in {where}",
+            lambda mod=mod, table=table, parse=parse:
+                distinct_check(mod, table, parse))
+
+
+# --- points 3 and 4: a failed lookup -------------------------------------
+
+# gh 2.103.3, the sidebar's query, run by the check author on 13 December
+# 2026 at 05:07:55 UTC with a token that is no token
+# (`GH_TOKEN=not-a-real-token gh pr list -R python/cpython --state all
+# --limit 100 --json headRefName,number,state,isDraft,statusCheckRollup`,
+# stderr redirected to this file): GitHub's API refused it, exit 1. What a
+# revoked or expired login gets.
+GH_401 = FIXTURES / "gh-2.103.3-pr-list-401.stderr"
+# The first change's recordings of the same query: with no network (exit 1;
+# the check author recorded it again in an unshared network namespace at
+# 05:07:55 UTC, byte for byte the same) and GitHub timing out (HTTP 504).
+GH_OFFLINE = WS.GH_OFFLINE
+GH_504 = WS.GH_504
+
+# Like test-waiting-state's gh stand-in, with one addition: a project whose
+# folder has a file of its own under $GH_MODE.d is answered from that file,
+# so two projects can get different answers in one sidebar.
+GH_STAND_IN = """#!/bin/bash
+# gh, replaying what $GH_MODE names; every call is logged.
+printf '%s\\n' "$*" >> "$GH_LOG"
+mode=$GH_MODE
+own=$GH_MODE.d/$(pwd -P | tr / _)
+[ -e "$own" ] && mode=$own
+case "$(cat "$mode")" in
+  answer:*) cat -- "$(cut -d: -f2- < "$mode")" ;;
+  fail:*) cat -- "$(cut -d: -f2- < "$mode")" >&2; exit 1 ;;
+esac
+"""
+
+STALE = 600.0  # the 10-minute limit, which stays
+# Data this old when a test's failed lookup starts: under the limit by more
+# than one sidebar session takes.
+NEARLY_STALE = STALE - 20.0
+WAITING = "waiting on CI"  # the pane on IN_PROGRESS's worktree
+NOTHING_STORED = "a project with nothing stored"
+
+
+def age_all(s, when: float) -> None:
+    """Every file the sidebars left is as old as WHEN."""
+    for path in s.state.rglob("*"):
+        os.utime(path, (when, when))
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t",
+         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+         *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def alerts(sidebar, since: int) -> list[str]:
+    return [c[-1] for c in sidebar.ran[since:]
+            if c[:2] == ("tmux", "display-message")]
+
+
+async def lookup(sidebar, s, hold: float = 3.0, seconds: float = 20.0) -> None:
+    """Run a fresh sidebar until it has looked up the pull requests and
+    then scanned for HOLD seconds more, which is several scans."""
+    asked = len(s.gh_calls())
+    seen: list[float] = []
+
+    def ready() -> bool:
+        if not seen and len(s.gh_calls()) > asked:
+            seen.append(time.time())
+        return bool(seen) and time.time() - seen[0] >= hold
+
+    await sidebar.session(ready, seconds)
+
+
+def timed_scan(s) -> tuple[subprocess.CompletedProcess[str], float]:
+    """A scan, and the median of three scans' time in seconds."""
+    times, done = [], None
+    for _ in range(3):
+        start = time.monotonic()
+        done = s.scan("--json")
+        times.append(time.monotonic() - start)
+    return done, statistics.median(times)
+
+
+def row(s, done, name: str) -> dict | None:
+    rows = {r["pane_id"]: r for r in json.loads(done.stdout or "[]")}
+    return rows.get(s.panes[name])
+
+
+def until(when: float) -> None:
+    time.sleep(max(0.0, when - time.time()))
+
+
+def all_of(*parts: tuple[bool, str]) -> tuple[bool, str]:
+    failed = [detail for ok, detail in parts if not ok]
+    return not failed, "; ".join(failed)
+
+
+def labelled(label: str, part: tuple[bool, str]) -> tuple[bool, str]:
+    return part[0], f"{label}: {part[1]}"
+
+
+def quiet(done) -> tuple[bool, str]:
+    said = WS.own_stderr(done.stderr)
+    ok = done.returncode == 0 and said == ""
+    return ok, f"the scan exited {done.returncode} with stderr={said!r}"
+
+
+async def lookup_checks(results) -> None:
+    with WS.server() as s:
+        gh = s.bin / "gh"
+        gh.write_text(GH_STAND_IN)
+        (s.root / "gh-mode.d").mkdir()
+        trees = WS.make_worktrees(s.root)
+        s.add(WAITING, "claude", WS.CLAUDE_DONE, trees[WS.IN_PROGRESS])
+        # A second project, on a branch whose CI the answers say runs, for
+        # which no lookup ever succeeds.
+        other = s.root / "other"
+        git(s.root, "init", "-q", "-b", WS.IN_PROGRESS, str(other))
+        git(other, "commit", "-q", "--allow-empty", "--no-verify", "-m", "i")
+        (s.root / "gh-mode.d" / str(other).replace("/", "_")).write_text(
+            f"fail:{GH_401}")
+        s.add(NOTHING_STORED, "claude", WS.CLAUDE_DONE, other)
+        s.settle({WAITING: WS.CLAUDE_DONE, NOTHING_STORED: WS.CLAUDE_DONE})
+        sidebar = WS.Sidebar(s)
+
+        def says(name: str, state: str) -> Callable[[], bool]:
+            return lambda: s.rows()[0][name]["state"] == state
+
+        def waiting(done, label: str) -> tuple[bool, str]:
+            return labelled(label, WS.expect(row(s, done, WAITING), "waiting",
+                                             WS.CI))
+
+        def done_(done, name: str, label: str) -> tuple[bool, str]:
+            return labelled(label, WS.expect(row(s, done, name), "done"))
+
+        def no_alert(since: int, label: str) -> tuple[bool, str]:
+            said = alerts(sidebar, since)
+            return said == [], f"{label}: want no alert; got {said}"
+
+        # --- a lookup fails once, then succeeds -------------------------
+        s.gh_mode.write_text(f"answer:{WS.GH_CHECKS}")
+        await sidebar.session(says(WAITING, "waiting"), 15)
+        start = s.scan("--json")
+        aged = time.time() - NEARLY_STALE
+        age_all(s, aged)
+        s.gh_mode.write_text(f"fail:{GH_OFFLINE}")
+        mark = len(sidebar.ran)
+        await lookup(sidebar, s)
+        failed_once = s.scan("--json")
+        once_alerts = no_alert(mark, "while that lookup failed")
+        in_time = time.time() - aged < STALE
+        s.gh_mode.write_text(f"answer:{WS.GH_CHECKS}")
+        await lookup(sidebar, s, hold=1.0)
+        succeeded = s.scan("--json")
+        until(aged + STALE + 1)
+        renewed = s.scan("--json")
+        results.check(
+            "follow-up point 3: a lookup fails once, then succeeds: waiting "
+            "on CI throughout",
+            lambda: all_of(
+                waiting(start, "before the lookup"),
+                waiting(failed_once, "after a failed lookup, the data 9m40s "
+                        "old"),
+                (in_time, "the test took too long to fail a lookup inside "
+                 "the limit"),
+                waiting(succeeded, "after the next lookup succeeded"),
+                waiting(renewed, "10 minutes after the old data, as the "
+                        "successful lookup renewed it")))
+        results.check(
+            "follow-up point 3: a failed lookup raises no alert for a session "
+            "waiting on CI",
+            lambda: all_of(waiting(failed_once, "after the failed lookup"),
+                           once_alerts))
+        results.check(
+            "follow-up point 3: a failed lookup for a project with nothing "
+            "stored leaves it done, while one with stored data keeps waiting",
+            lambda: all_of(
+                done_(failed_once, NOTHING_STORED, "nothing stored"),
+                waiting(failed_once, "stored data"),
+                labelled("the scan", quiet(failed_once))))
+
+        # --- lookups keep failing past the limit ------------------------
+        aged = time.time() - NEARLY_STALE
+        age_all(s, aged)
+        s.gh_mode.write_text(f"fail:{GH_504}")
+        mark = len(sidebar.ran)
+        await lookup(sidebar, s)
+        still = s.scan("--json")
+        still_alerts = no_alert(mark, "while lookups failed")
+        in_time = time.time() - aged < STALE
+        until(aged + STALE + 1)
+        stale, stale_time = timed_scan(s)
+        # The same scan with no CI data at all: the checks folder moved away.
+        checks = [p for p in s.state.rglob("checks") if p.is_dir()]
+        moved = [p.rename(p.with_name("checks-away")) for p in checks]
+        bare, bare_time = timed_scan(s)
+        for p, was in zip(moved, checks):
+            p.rename(was)
+        s.gh_mode.write_text(f"fail:{GH_OFFLINE}")
+        await lookup(sidebar, s)
+        later = s.scan("--json")
+        results.check(
+            "follow-up point 3: lookups that keep failing: waiting on CI, "
+            "with no alert, until the data is 10 minutes old",
+            lambda: all_of(
+                waiting(still, "after a failed lookup, the data 9m40s old"),
+                (in_time, "the test took too long to fail a lookup inside "
+                 "the limit"),
+                still_alerts))
+        results.check(
+            "follow-up point 4: data past 10 minutes with only failed lookups: "
+            "done, silently, no slower than with no CI data",
+            lambda: all_of(
+                waiting(still, "before the limit"),
+                done_(stale, WAITING, "past the limit"),
+                labelled("past the limit", quiet(stale)),
+                (stale_time <= bare_time + 0.5,
+                 f"a scan past the limit took {stale_time:.2f}s, one with no "
+                 f"CI data {bare_time:.2f}s"),
+                done_(bare, WAITING, "with no CI data"),
+                done_(later, WAITING, "after another failed lookup")))
+
+        # --- a lookup fails after the checks in fact finished -----------
+        s.gh_mode.write_text(f"answer:{WS.GH_CHECKS}")
+        await sidebar.session(says(WAITING, "waiting"), 15)
+        # The run has finished on GitHub (GH_FINISHED is the same query
+        # after it did), but the lookup that would say so fails.
+        s.gh_mode.write_text(f"fail:{GH_401}")
+        mark = len(sidebar.ran)
+        await lookup(sidebar, s)
+        unknown = s.scan("--json")
+        unknown_alerts = no_alert(mark, "while the lookup failed")
+        s.gh_mode.write_text(f"answer:{WS.GH_FINISHED}")
+        mark = len(sidebar.ran)
+        await lookup(sidebar, s, hold=3.0)
+        finished = s.scan("--json")
+        said = alerts(sidebar, mark)
+        branch = WS.IN_PROGRESS
+        results.check(
+            "follow-up point 3: a lookup fails after the checks finished: "
+            "waiting, no alert, until a lookup finds them finished",
+            lambda: all_of(
+                waiting(unknown, "after the failed lookup"),
+                unknown_alerts,
+                done_(finished, WAITING, "after the lookup that found them "
+                      "finished"),
+                (len([a for a in said if branch in a and " done" in a]) == 1,
+                 f"want one alert that {branch} is done once a lookup finds "
+                 f"the checks finished; got {said}")))
+        # A sidebar's last scan can outlive it; let it finish in this loop.
+        await asyncio.sleep(2)
+
+
+def write_checks_check() -> tuple[bool, str]:
+    """agent-sidebar's own unit, as test-agent-sidebar held it to the old
+    rule ("a failed lookup leaves nothing behind"), now to the new one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        state = Path(tmp) / "state" / "state.json"
+        path = SIDEBAR.checks_path(state, "/src/koyr")
+        prs = {"feat/x": {"number": 1, "state": "OPEN", "draft": False,
+                          "checks_running": True}}
+        SIDEBAR.write_checks(path, "/src/koyr", prs)
+        before = path.read_text() if path.exists() else None
+        nine = time.time() - 540
+        os.utime(path, (nine, nine))
+        SIDEBAR.write_checks(path, "/src/koyr", None)
+        kept = path.exists() and path.read_text() == before
+        age = path.stat().st_mtime if path.exists() else None
+        empty = SIDEBAR.checks_path(state, "/src/hoyr")
+        SIDEBAR.write_checks(empty, "/src/hoyr", None)
+        parts = [
+            (kept, f"want the stored data kept as it was, {before!r}; got "
+             f"{path.read_text() if path.exists() else 'no file'!r}"),
+            (age is not None and abs(age - nine) < 1,
+             "want its age kept, 9 minutes; got "
+             + (f"{(time.time() - age) / 60:.1f} minutes" if age else
+                "no file")),
+            (not empty.exists(), "want no file for a project with nothing "
+             "stored; one was written"),
+        ]
+        return all_of(*parts)
+
+
+# --- point 5: the words --------------------------------------------------
+
+COLOUR_WORDS = (
+    r"orange|amber|brown|ochre|gold(?:en)?|rust|copper|bronze|tan|coral|"
+    r"salmon|peach|red|pink|rose|maroon|crimson|scarlet|magenta|purple|"
+    r"violet|indigo|lavender|navy|blue|teal|cyan|turquoise|aqua|green|olive|"
+    r"lime|yellow|khaki|grey|gray|black|white|colou?r ?\(?\d+\)?"
+)
+
+
+def sentences(text: str) -> list[str]:
+    text = re.sub(r"\s+", " ", text)
+    return [p.strip() for p in re.split(r"(?<=[.!?|])\s+", text) if p]
+
+
+def failed_lookup_said(text: str) -> tuple[bool, str]:
+    said = sentences(text)
+    fail = re.compile(r"\bfail(?:s|ed|ing|ure)?\b", re.I)
+    look = re.compile(r"\blook(?:s|ed)?[ -]?ups?\b|\bgh\b", re.I)
+    keeps = [i for i, s in enumerate(said) if fail.search(s)
+             and look.search(s)
+             and re.search(r"\b(?:keeps?|kept|keeping)\b", s, re.I)]
+    old = [s for s in said if fail.search(s) and look.search(s)
+           and re.search(r"leaves? nothing|delet|remov|forget|drop|throws? "
+                         r"away|clear", s, re.I)]
+    # The limit, in that sentence or the two after it.
+    limit = any(re.search(r"\b(?:10|ten) minutes\b", " ".join(said[i:i + 3]),
+                          re.I) for i in keeps)
+    keeps = [said[i] for i in keeps]
+    ok = bool(keeps) and not old and limit
+    return ok, (f"want a sentence saying a failed lookup keeps the last CI "
+                f"data, the 10-minute limit named, and no sentence of the old "
+                f"rule; found keep={keeps[:1]}, old rule={old[:1]}, "
+                f"limit next to it={'yes' if limit else 'no'}")
+
+
+def colour_named(text: str) -> tuple[bool, str]:
+    found = [s for s in sentences(text)
+             if re.search(r"\bwaiting\b(?! for you)", s)
+             and re.search(rf"\b(?:{COLOUR_WORDS})\b", s, re.I)]
+    return bool(found), ("want a sentence naming waiting's colour; none of "
+                         "the sentences on `waiting` names a colour")
+
+
+def word_checks(results) -> None:
+    def help_text() -> str:
+        return subprocess.run([str(AGENT_SCAN), "--help"], capture_output=True,
+                              text=True).stdout
+
+    docs = (
+        ("the README", lambda: (REPO / "README.md").read_text()),
+        ("the agent-sidebar skill",
+         lambda: (REPO / "skills" / "agent-sidebar" / "SKILL.md").read_text()),
+        ("agent-scan --help", help_text),
+    )
+    for where, read in docs:
+        results.check(f"follow-up point 5: {where} says what a failed lookup "
+                      "does", lambda read=read: failed_lookup_said(read()))
+    for where, read in docs:
+        results.check(f"follow-up point 5: {where} names waiting's colour",
+                      lambda read=read: colour_named(read()))
+
+
+# --- main ----------------------------------------------------------------
+
+SCAN = None
+SIDEBAR = None
+
+
+def main() -> int:
+    global SCAN, SIDEBAR
+    # Settings and saves stay out of the user's own folders, and git calls
+    # from a pre-commit hook out of this repository.
+    os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
+    os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp()
+    for var in [v for v in os.environ
+                if v.startswith(("GIT_", "AGENT_SIDEBAR_"))]:
+        del os.environ[var]
+    os.environ["GIT_CEILING_DIRECTORIES"] = tempfile.gettempdir()
+    SCAN = load("agent_scan", AGENT_SCAN)
+    SIDEBAR = load("agent_sidebar", AGENT_SIDEBAR)
+    WS.SCAN, WS.SIDEBAR = SCAN, SIDEBAR
+    results = WS.Results()
+    colour_checks(results)
+    results.check(
+        "follow-up point 3: a failed lookup leaves the stored data and its "
+        "age as they were (write_checks)", write_checks_check)
+    asyncio.run(lookup_checks(results))
+    word_checks(results)
+    total = results.passed + results.failed
+    print(f"\n{results.passed}/{total} passed")
+    return 1 if results.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

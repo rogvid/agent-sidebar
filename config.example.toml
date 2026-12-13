@@ -30,3 +30,10 @@
 
 # What runs in the sidebar pane.
 # command = "agent-sidebar"
+
+# The background the state colours are drawn for: "dark", "light", or
+# "auto", what the sidebar's terminal reports as its background colour
+# when the sidebar starts (dark when it reports none). On a light
+# background `waiting` is dark orange (colour 94), on a dark one orange
+# (colour 208).
+# background = "auto"
