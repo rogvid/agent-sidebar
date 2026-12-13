@@ -73,7 +73,7 @@ set -g @agent-sidebar-status off    # leave status-right alone (default: the age
 The status bar shows one coloured count per agent state, most urgent first, so you see an agent waiting for you while the sidebar is closed.
 A theme plugin that sets `status-right` itself replaces it if the theme loads after agent-sidebar: list agent-sidebar after the theme, or turn the option off and put `#(agent-scan --tmux)` in your own `status-right`.
 
-Everything else is in `~/.config/agent-sidebar/config.toml`: the sessions to leave out, the harnesses offered for a new worktree, the sidebar's width.
+Everything else is in `~/.config/agent-sidebar/config.toml`: the sessions to leave out, the harnesses offered for a new worktree, the sidebar's width, the background the colours are drawn for.
 [`config.example.toml`](config.example.toml) lists every setting at its default, and `agent-sidebar-config check` says what is wrong with the file.
 
 ## Using it
@@ -93,6 +93,11 @@ Each agent is in one state, most urgent first:
 When an agent in another window becomes `blocked`, `interrupted` or `done`, tmux says so on the status line.
 `waiting` raises no alert: the alert comes when the run ends and the agent is `done`.
 CI is known only while a sidebar runs, since the sidebar looks up the pull requests (with `gh`, every two minutes) and agent-scan reads what it found.
+A lookup that fails keeps the last answer, so an agent waiting on CI stays `waiting`, with no alert, until a lookup succeeds or the answer is 10 minutes old; after that it is `done`.
+
+`waiting` is drawn orange (colour 208) on a dark background, and dark orange (colour 94) on a light one, where 208 is too pale to read.
+When the sidebar starts it asks its terminal for the background colour (OSC 11, which tmux answers for its panes), and agent-scan's table and the status bar use what it found.
+Set `background = "light"` or `"dark"` in the config file if your terminal does not answer.
 
 In the sidebar, `?` lists every key and `ctrl+p` searches them.
 The ones used most:

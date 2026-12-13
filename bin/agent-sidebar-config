@@ -18,6 +18,9 @@ Every setting is optional, and so is the file:
   yolo       whether the dialog's yolo checkbox starts ticked
   width      the sidebar's width in columns
   command    what runs in the sidebar pane
+  background the background the state colours are drawn for: dark,
+             light, or auto, the background the sidebar's terminal
+             reports when the sidebar starts (dark if it reports none)
 
 For each setting the first of these that has it wins: the project's
 `git config agent-sidebar.harness` / `agent-sidebar.yolo` (agent and yolo,
@@ -56,7 +59,10 @@ DEFAULTS: dict[str, Any] = {
     "yolo": True,
     "width": 36,
     "command": "agent-sidebar",
+    "background": "auto",
 }
+# Settings that take one of a few words.
+CHOICES = {"background": ("auto", "dark", "light")}
 # hide has no variable: it names sessions, and which sessions are yours is
 # a thing to write down once, not to export.
 VARIABLES = {
@@ -65,6 +71,7 @@ VARIABLES = {
     "yolo": "AGENT_SIDEBAR_YOLO",
     "width": "AGENT_SIDEBAR_WIDTH",
     "command": "AGENT_SIDEBAR_COMMAND",
+    "background": "AGENT_SIDEBAR_BACKGROUND",
 }
 # Per project, set with `git config` in the repository.
 GIT_KEYS = {
@@ -102,6 +109,10 @@ def _check(key: str, value: Any) -> None:
         # TOML's true is a Python int too.
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ConfigError(f"{key} must be a whole number above 0")
+    elif key in CHOICES:
+        if value not in CHOICES[key]:
+            raise ConfigError(f"{key} must be one of "
+                              f"{', '.join(CHOICES[key])}")
     # bash reads the answers a line each, so a value may not span two.
     elif not isinstance(value, str) or not value or "\n" in value:
         raise ConfigError(f"{key} must be one line of text")
@@ -164,6 +175,8 @@ def _parse(key: str, raw: str) -> Any:
         except ValueError:
             return None
         return value if value > 0 else None
+    if key in CHOICES:
+        return raw if raw in CHOICES[key] else None
     # One line, as in the file: bash reads the answers a line each.
     return raw if raw and "\n" not in raw else None
 

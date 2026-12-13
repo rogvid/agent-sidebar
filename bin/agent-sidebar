@@ -23,7 +23,17 @@ left in the background, or CI on its branch's pull request - is
 `waiting`, says on what, and needs nothing from you yet. For that the
 sidebar leaves which branches have checks in progress, from each pull
 request lookup, in $XDG_STATE_HOME/agent-sidebar/checks/ for agent-scan
-(see there).
+(see there). A lookup that fails keeps the last answer and its age, so an
+agent waiting on CI stays waiting through it, until a lookup succeeds or
+the answer is ten minutes old.
+
+`waiting` is drawn orange (colour 208), and dark orange (colour 94) on a
+light background. When it starts, the sidebar asks its terminal for the
+background colour (OSC 11, which tmux answers for its panes) and leaves
+what it found in $XDG_STATE_HOME/agent-sidebar/background, so that
+agent-scan's table and the status bar draw for the same background. The
+config's `background` (dark or light) overrides it; with no answer it is
+dark.
 
 A bar in the gutter marks the agents in the window you are looking at. On
 an agent's second line, `#12` is its branch's pull request, coloured by
@@ -79,8 +89,10 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shlex
 import subprocess
+import termios
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterable
@@ -125,16 +137,24 @@ SAVE_SPACING = 600.0
 
 # agent-scan's colours, as terminal palette names so the sidebar reads in
 # the same theme as the panes beside it; waiting's is the one the palette
-# has no hue left for (see agent-scan's ORANGE).
-STATE_COLOR = {
-    "blocked": "yellow",
-    "interrupted": "magenta",
-    "done": "green",
-    "waiting": "color(208)",
-    "running": "blue",
-    "delegated": "cyan",
-    "limited": "red",
+# has no hue left for, and the one that differs between a dark background
+# and a light one (see agent-scan's ORANGE and DARK_ORANGE).
+STATE_COLOR_BY_BACKGROUND = {
+    "dark": {
+        "blocked": "yellow",
+        "interrupted": "magenta",
+        "done": "green",
+        "waiting": "color(208)",
+        "running": "blue",
+        "delegated": "cyan",
+        "limited": "red",
+    },
 }
+STATE_COLOR_BY_BACKGROUND["light"] = (
+    STATE_COLOR_BY_BACKGROUND["dark"] | {"waiting": "color(94)"})
+# The colours drawn with: the dark background's until use_background()
+# says otherwise.
+STATE_COLOR = STATE_COLOR_BY_BACKGROUND["dark"]
 STATE_ORDER = (
     "blocked", "interrupted", "done", "waiting", "running", "delegated",
     "limited",
@@ -731,6 +751,110 @@ def state_path() -> Path:
         "~/.local/state"
     )
     return Path(base) / "agent-sidebar" / "state.json"
+
+
+# --- background ---
+
+# OSC 11 asks the terminal for its background colour; DA1 after it asks
+# what the terminal is, which every terminal answers. One that knows no
+# OSC 11 answers only DA1, so the question never waits out its timeout
+# there, and the answers come in the order asked.
+BACKGROUND_QUESTION = b"\033]11;?\033\\\033[c"
+BACKGROUND_ANSWER = re.compile(
+    rb"\033\]11;rgba?:([0-9a-f]{1,4})/([0-9a-f]{1,4})/([0-9a-f]{1,4})",
+    re.IGNORECASE)
+DA1_ANSWER = re.compile(rb"\033\[\?[\d;]*c")
+# Where black text and white text read equally well (WCAG contrast): a
+# background lighter than this is light.
+MID_LUMINANCE = 0.0525 ** 0.5 - 0.05
+
+
+def background_of(answer: bytes) -> str | None:
+    """light or dark, from a terminal's answer to OSC 11; None when ANSWER
+    holds none."""
+    found = BACKGROUND_ANSWER.search(answer)
+    if not found:
+        return None
+
+    def linear(digits: bytes) -> float:
+        c = int(digits, 16) / (16 ** len(digits) - 1)
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = map(linear, found.groups())
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return "light" if luminance > MID_LUMINANCE else "dark"
+
+
+def ask_background(tty: str = "/dev/tty", timeout: float = 1.0) -> str | None:
+    """light or dark, as the terminal on TTY says its background is; None
+    when there is no terminal, or it does not say within TIMEOUT seconds.
+    Asked before the app starts, while nothing else reads the terminal."""
+    try:
+        fd = os.open(tty, os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None
+    answer = b""
+    try:
+        saved = termios.tcgetattr(fd)
+        quiet = termios.tcgetattr(fd)
+        # Answers byte by byte, and not echoed onto the screen.
+        quiet[3] &= ~(termios.ICANON | termios.ECHO)
+        termios.tcsetattr(fd, termios.TCSANOW, quiet)
+        try:
+            os.write(fd, BACKGROUND_QUESTION)
+            deadline = time.monotonic() + timeout
+            while not DA1_ANSWER.search(answer):
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([fd], [], [], left)[0]:
+                    break
+                answer += os.read(fd, 256)
+        finally:
+            termios.tcsetattr(fd, termios.TCSANOW, saved)
+    except (OSError, termios.error):
+        pass
+    finally:
+        os.close(fd)
+    return background_of(answer)
+
+
+def record_background(path: Path, found: str | None) -> None:
+    """Leave FOUND at PATH for agent-scan, or nothing when nothing was
+    found: an older answer may be another terminal's."""
+    try:
+        if found is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix(".partial")
+        partial.write_text(found + "\n")
+        partial.replace(path)
+    except OSError:
+        pass
+
+
+def choose_background(
+    path: Path, ask: Callable[[], str | None] = ask_background,
+) -> str:
+    """dark or light: the config's `background` when it names one, else
+    what the terminal says, which is left at PATH for agent-scan; dark when
+    it says nothing."""
+    chosen = config.get("background")
+    if chosen in STATE_COLOR_BY_BACKGROUND:
+        return chosen
+    found = ask()
+    record_background(path, found)
+    return found or "dark"
+
+
+def use_background(background: str) -> None:
+    """Draw the states in the colours for BACKGROUND from now on."""
+    global STATE_COLOR
+    STATE_COLOR = STATE_COLOR_BY_BACKGROUND[background]
+
+
+def background_path(state: Path) -> Path:
+    """Beside the state file, where agent-scan looks for it."""
+    return state.with_name("background")
 
 
 def load_state(path: Path) -> tuple[set[str], set[str]]:
@@ -1349,12 +1473,13 @@ def checks_path(state: Path, project: str) -> Path:
 
 def write_checks(path: Path, project: str, prs: PullRequests | None) -> None:
     """Keep the branches of PROJECT whose open pull request has checks in
-    progress, as PRS has them; with no PRS, because the lookup failed,
-    keep nothing, so no older answer outlives it."""
+    progress, as PRS has them. With no PRS, because the lookup failed, the
+    last answer stays as it was, its age too: a failure says nothing about
+    the checks, and an agent waiting on them should not turn done, and
+    alert, for one. agent-scan stops believing it at ten minutes old."""
+    if prs is None:
+        return
     try:
-        if prs is None:
-            path.unlink(missing_ok=True)
-            return
         running = sorted(branch for branch, pr in prs.items()
                          if pr.get("checks_running"))
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1970,8 +2095,10 @@ class AgentSidebar(App[None]):
 
     async def fetch_pull_requests(self, project: str, cwd: str) -> None:
         prs = await self._pull_requests(cwd)
-        # A project gh cannot see simply shows no pull requests.
-        self._prs[project] = prs or {}
+        # A project gh cannot see simply shows no pull requests; one it saw
+        # before keeps them through a failed lookup, as the checks do.
+        if prs is not None or project not in self._prs:
+            self._prs[project] = prs or {}
         await asyncio.to_thread(
             write_checks, checks_path(self._state, project), project, prs)
         self.show_rows()
@@ -2490,5 +2617,10 @@ class AgentSidebar(App[None]):
         await self._run(GLUE, "close")
 
 
-if __name__ == "__main__":
+def main() -> None:
+    use_background(choose_background(background_path(state_path())))
     AgentSidebar().run()
+
+
+if __name__ == "__main__":
+    main()
