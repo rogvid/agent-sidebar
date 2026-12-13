@@ -134,6 +134,122 @@ class Fake:
         return self.prs
 
 
+def check_run(status: str, conclusion: str = "") -> dict:
+    return {"__typename": "CheckRun", "status": status,
+            "conclusion": conclusion}
+
+
+def status_context(state: str) -> dict:
+    return {"__typename": "StatusContext", "state": state}
+
+
+# What `gh pr list --json headRefName,number,state,isDraft,
+# statusCheckRollup` answers, newest first, in the shapes of the real
+# answers in tests/fixtures/waiting-state: a check run has a status, and a
+# conclusion once COMPLETED; a commit status has only a state.
+GH_ROLLUPS = [
+    {"headRefName": "feat/queued", "number": 9, "state": "OPEN",
+     "isDraft": False,
+     "statusCheckRollup": [check_run("COMPLETED", "SUCCESS"),
+                           check_run("QUEUED")]},
+    {"headRefName": "feat/status", "number": 8, "state": "OPEN",
+     "isDraft": False,
+     "statusCheckRollup": [status_context("SUCCESS"),
+                           status_context("PENDING")]},
+    {"headRefName": "feat/draft", "number": 7, "state": "OPEN",
+     "isDraft": True, "statusCheckRollup": [check_run("IN_PROGRESS")]},
+    {"headRefName": "feat/merged", "number": 6, "state": "MERGED",
+     "isDraft": False, "statusCheckRollup": [check_run("IN_PROGRESS")]},
+    {"headRefName": "feat/failed", "number": 5, "state": "OPEN",
+     "isDraft": False,
+     "statusCheckRollup": [check_run("COMPLETED", "FAILURE"),
+                           status_context("SUCCESS")]},
+    {"headRefName": "feat/none", "number": 4, "state": "OPEN",
+     "isDraft": False, "statusCheckRollup": []},
+    # An older pull request of a branch used again: the newest one counts.
+    {"headRefName": "feat/queued", "number": 3, "state": "CLOSED",
+     "isDraft": False, "statusCheckRollup": []},
+]
+
+
+async def waiting_cases(mod) -> list[tuple[str, bool, str]]:
+    """The waiting state: how the sidebar draws it, and the checks it
+    leaves agent-scan from each pull request lookup."""
+    results: list[tuple[str, bool, str]] = []
+
+    def check(name: str, got: object, want: object) -> None:
+        results.append((name, got == want,
+                        "" if got == want else f"want={want!r} got={got!r}"))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        answer = root / "answer.json"
+        answer.write_text(json.dumps(GH_ROLLUPS))
+        calls = root / "calls"
+        gh = root / "bin" / "gh"
+        gh.parent.mkdir()
+        gh.write_text(f'#!/bin/sh\necho "$*" >> {calls}\ncat {answer}\n')
+        gh.chmod(0o755)
+        path = os.environ["PATH"]
+        os.environ["PATH"] = f"{gh.parent}:{path}"
+        try:
+            prs = await mod.pull_requests(str(root))
+        finally:
+            os.environ["PATH"] = path
+        check("a lookup asks gh for the checks too",
+              "statusCheckRollup" in calls.read_text(), True)
+        running = sorted(b for b, pr in (prs or {}).items()
+                         if pr["checks_running"])
+        check("checks still to finish on open pull requests, drafts too",
+              running, ["feat/draft", "feat/queued", "feat/status"])
+
+        state = root / "state" / "state.json"
+        checks = mod.checks_path(state, "/src/koyr")
+        mod.write_checks(checks, "/src/koyr", prs)
+        check("they are kept for agent-scan, by project",
+              json.loads(checks.read_text()),
+              {"project_dir": "/src/koyr",
+               "running": ["feat/draft", "feat/queued", "feat/status"]})
+        check("a file per project", mod.checks_path(state, "/src/hoyr")
+              != checks and checks.parent == state.with_name("checks"), True)
+        hour_ago = time.time() - 3600
+        os.utime(checks, (hour_ago, hour_ago))
+        mod.write_checks(checks, "/src/koyr", prs)
+        check("written again when nothing changed, so it reads fresh",
+              checks.stat().st_mtime > hour_ago + 3000, True)
+        mod.write_checks(checks, "/src/koyr", None)
+        check("a failed lookup leaves nothing behind", checks.exists(), False)
+        mod.write_checks(checks, "/src/koyr", None)
+        check("nor fails when there was nothing", checks.exists(), False)
+
+        fake = Fake([row("koyr", "%1", project_dir="/src/koyr")], set())
+        fake.prs = {"main": {"number": 12, "state": "OPEN", "draft": False,
+                             "checks_running": True}}
+        app = mod.AgentSidebar(scan=fake.scan, panes_here=fake.panes_here,
+                               run=fake.run, pull_requests=fake.pull_requests,
+                               accounts=fake.list_accounts, state=state)
+        async with app.run_test(size=(36, 30)) as pilot:
+            await pilot.pause(0.3)
+        mine = mod.checks_path(state, "/src/koyr")
+        check("the app keeps them after its lookup",
+              json.loads(mine.read_text()) if mine.exists() else None,
+              {"project_dir": "/src/koyr", "running": ["main"]})
+
+    shown = plain(mod.agent_prompt(
+        row("koyr", "%1", "waiting", waiting_on="2 shells",
+            message="Tests started."), here=False), width=60)
+    check("a waiting agent says on what, then its message",
+          "waiting on 2 shells · Tests started." in shown, True)
+    shown = plain(mod.agent_prompt(
+        row("koyr", "%1", "waiting", waiting_on="CI", message="-"),
+        here=False), width=60)
+    check("and on what alone when it said nothing",
+          shown.rstrip().endswith("waiting on CI"), True)
+    check("any other agent says its message",
+          mod.row_message(row("koyr", "%1")), "hello")
+    return results
+
+
 async def app_cases(mod) -> list[tuple[str, bool, str]]:
     from textual.widgets import Checkbox, Input, OptionList, Static
 
@@ -2106,6 +2222,8 @@ def main() -> int:
 
     for name, ok, detail in asyncio.run(app_cases(mod)):
         report("app", name, ok, detail)
+    for name, ok, detail in asyncio.run(waiting_cases(mod)):
+        report("waiting", name, ok, detail)
     for name, ok, detail in asyncio.run(project_default_cases(mod)):
         report("app", name, ok, detail)
     for name, ok, detail in asyncio.run(fold_cases(mod)):

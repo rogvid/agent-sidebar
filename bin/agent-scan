@@ -20,7 +20,10 @@ it costs you to ignore the row, not for the widget that is on screen:
 
   blocked      stopped mid-task on a dialog; the task stays frozen
   interrupted  you stopped it and it is asking what to do instead
-  done         turn finished and waiting on you; nothing is frozen
+  done         turn finished, nothing it started still runs; up to you
+  waiting      turn finished, but something it started still runs:
+               background shells, or CI on its branch's pull request;
+               needs nothing yet, and turns done when the run ends
   running      working; needs nothing
   delegated    parked until the agents it spawned report back; needs nothing
   limited      stopped by a usage limit until it resets; nothing to say to it
@@ -29,6 +32,16 @@ Rows sort in that order, and inside a state the freshest clock first: the
 pane that handed its turn back a minute ago sits above the one that
 finished an hour ago, and a pane whose clock the screen does not record
 sinks to the bottom of its state. Read top-down, the list is a queue.
+
+A claude says in its footer how many shells it left running in the
+background (`· 2 shells ·`); that is what `waiting` reads off the pane. CI
+is not on the pane: agent-sidebar, which looks up each project's pull
+requests every two minutes, leaves which branches have checks still in
+progress in $XDG_STATE_HOME/agent-sidebar/checks/, and agent-scan reads
+that and asks GitHub nothing itself. A lookup that failed leaves nothing
+there, and what is ten minutes old, with no sidebar left to look again, is
+not believed, so CI is only waited on while a sidebar runs. Every other
+state wins over `waiting`: a pane on a dialog is blocked whatever runs.
 
 Usage: agent-scan [scan] [--no-color | --json | --tmux]
 
@@ -56,7 +69,8 @@ tokens, else ok, or unknown), and `message_full`: the whole of what the pane las
 `message` is the first line of it, cut short, such as all of a recap, and
 `draft`: unsent text in its input box ("" when the box is empty or not one
 agent-scan can read), and `started`: when its harness process started, in
-Unix seconds.
+Unix seconds, and `waiting_on`: what a waiting row waits on, such as `2
+shells`, `CI` or `1 shell, CI`, and "" for a row in any other state.
 
 --json also says what it takes to start each agent again: `argv`, the
 harness's command line, `account`, the folder of the account it runs on,
@@ -147,21 +161,30 @@ BLUE, YELLOW, GREEN, RED, MAGENTA, CYAN = (
 # the selected row on colour 8, which left the dimmed columns unreadable at
 # exactly the moment you were looking at them.
 MUTED = "\033[38;5;250m"
+# The 16-colour palette has no hue left for `waiting`: its bright colours
+# are the plain ones again in most themes, white is the text colour and
+# black the background. So it takes a fixed orange from the 256-colour
+# cube, as MUTED takes its grey: the one hue that stays clear of every
+# other state's, running's blue above all, in light and dark themes alike.
+ORANGE = "\033[38;5;208m"
 STATE_COLOR = {
     "blocked": YELLOW,
     "interrupted": MAGENTA,
     "running": BLUE,
+    "waiting": ORANGE,
     "delegated": CYAN,
     "done": GREEN,
     "limited": RED,
 }
-# Most-needed first, which is what puts `done` above the two states that
-# are still moving: a finished turn is idle until you read it and say
-# something, while a running or delegated pane is asking for nothing. A
-# limited pane is last: nothing you say reaches it before the limit resets.
+# Most-needed first, which is what puts `done` above the states that are
+# still moving: a finished turn is idle until you read it and say
+# something, while a waiting, running or delegated pane is asking for
+# nothing. Waiting comes first of those: it is the nearest to needing you,
+# at the end of a run it did not have to watch. A limited pane is last:
+# nothing you say reaches it before the limit resets.
 STATE_ORDER = {
-    "blocked": 0, "interrupted": 1, "done": 2, "running": 3, "delegated": 4,
-    "limited": 5,
+    "blocked": 0, "interrupted": 1, "done": 2, "waiting": 3, "running": 4,
+    "delegated": 5, "limited": 6,
 }
 
 # Context rot: past this, a session's earlier turns are no longer really
@@ -358,6 +381,16 @@ LIMIT_RE = re.compile(
 # long the wait has been going.
 TRAY_RE = re.compile(r"^\s*[●◯○◌]\s+(\S.*)")
 TRAY_ELAPSED_RE = re.compile(r"(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?")
+# What claude's footer says while shells it started in the background
+# still run, as 2.1.346 draws it: `⏵⏵ auto mode on · 2 shells · ↓ to
+# manage` on the mode line, and in a turn `· 1 shell · esc to interrupt`.
+# The turn's closing line says it too, `· done 1:23 AM · 2 shells still
+# running`, but that line stays on the transcript after the shells end, so
+# only the footer under the input box is read. Either a `·`-separated part
+# of a footer row, or a row of its own.
+SHELLS_RE = re.compile(
+    r"(?:^\s*|·\s*)(\d+) shells?(?:\s+still running)?\s*(?=·|$)"
+)
 # The input box's own rules. Long enough not to catch `─ Worked for 17m ──`,
 # which claude draws as a transcript separator.
 BORDER_RE = re.compile(r"^\s*[─═]{10,}")
@@ -1324,6 +1357,25 @@ def messages(state: str, lines: list[str]) -> tuple[str, str]:
             pick_message(state, lines, whole=True))
 
 
+def background_shells(lines: list[str]) -> int:
+    """How many shells the agent left running in the background, from the
+    footer under its input box; 0 when the footer names none, or there is
+    no input box to find it under."""
+    body, _ = split_tray(lines)
+    borders = [i for i, line in enumerate(body) if BORDER_RE.match(line)]
+    if not borders:
+        return 0
+    for line in body[max(borders[-1] + 1, len(body) - FOOTER_LINES):]:
+        m = SHELLS_RE.search(line)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def shells_phrase(count: int) -> str:
+    return f"{count} shell" if count == 1 else f"{count} shells"
+
+
 def classify(lines: list[str]) -> str:
     body, _ = split_tray(lines)
     # Blocking on the user wins over everything else: it is the state that
@@ -1354,7 +1406,9 @@ def classify(lines: list[str]) -> str:
         return "interrupted"
     if limit_notice(region):
         return "limited"
-    return "done"
+    # Idle, and so far as the screen says: whether CI still runs is not on
+    # it, and collect_rows asks the sidebar's checks for that.
+    return "waiting" if background_shells(body) else "done"
 
 
 SUFFIX_SCALE = {"k": 1_000, "m": 1_000_000}
@@ -1573,7 +1627,7 @@ def state_seconds(state: str, lines: list[str], now: float) -> float | None:
         return parse_elapsed(body)
     if state == "delegated":
         return tray_elapsed(tray)
-    if state in ("done", "limited"):
+    if state in ("done", "waiting", "limited"):
         # The stamp on screen closes an older turn than the last one.
         return None if scrolled_up(body) else parse_done(body, now)
     return None
@@ -1587,7 +1641,7 @@ def state_duration(state: str, seconds: float | None) -> str:
         # wall-clock time since something happened are not.
         minutes, secs = divmod(int(seconds), 60)
         return f"{minutes}m{secs}s" if minutes else f"{secs}s"
-    if state in ("done", "limited"):
+    if state in ("done", "waiting", "limited"):
         return format_elapsed(seconds, floor="<1m")
     return format_elapsed(seconds)
 
@@ -1602,6 +1656,53 @@ def format_elapsed(seconds: float, floor: str | None = None) -> str:
         return f"{minutes}m"
     # `done` stamps carry whole minutes only, so seconds there are noise.
     return floor if floor else f"{secs}s"
+
+
+# --- CI ---
+
+# agent-sidebar looks up each project's pull requests every two minutes,
+# and leaves which branches have checks still in progress in a file per
+# project here: {"project_dir": "/src/koyr", "running": ["feat/x"]}. One
+# that is this old has missed five lookups: no sidebar is looking any more,
+# and what it says may have finished long ago.
+CHECKS_STALE = 600.0
+
+
+def checks_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser(
+        "~/.local/state")
+    return Path(base) / "agent-sidebar" / "checks"
+
+
+def ci_running(now: float) -> dict[str, frozenset[str]]:
+    """Each project folder's branches whose open pull request has checks in
+    progress, as the sidebar last found them; nothing for a project with
+    none, or whose file is stale or unreadable, so that with no CI running
+    the status bar has no branch to look up. No network: the sidebar did
+    that."""
+    try:
+        entries = list(os.scandir(checks_dir()))
+    except OSError:
+        return {}
+    found: dict[str, frozenset[str]] = {}
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        try:
+            if now - entry.stat().st_mtime >= CHECKS_STALE:
+                continue
+            with open(entry.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        folder, branches = data.get("project_dir"), data.get("running")
+        if isinstance(folder, str) and isinstance(branches, list):
+            running = frozenset(b for b in branches if isinstance(b, str))
+            if running:
+                found[folder] = running
+    return found
 
 
 # --- scan ---
@@ -1669,6 +1770,9 @@ class Row:
     # The project's folder, where its name may be another project's too;
     # the working directory outside a repository.
     project_dir: str = ""
+    # What a waiting row waits on: `2 shells`, `CI`, `1 shell, CI`. ""
+    # for a row in any other state.
+    waiting_on: str = ""
 
 
 def sort_key(row: Row) -> tuple[int, int, float, str]:
@@ -1708,8 +1812,17 @@ def collect_rows(hide: Sequence[str] = (), brief: bool = False) -> list[Row]:
     # Two agents in one working tree overwrite each other's edits with no
     # conflict and no warning, so it is worth saying out loud.
     trees = Counter(pane.cwd for pane, _, _ in agent_panes)
-    # One lookup per tree rather than per pane, for the same reason.
+    # One lookup per tree rather than per pane, for the same reason. The
+    # status bar's brief rows look one up only to match an idle pane's
+    # branch against CI, and only while there is CI to match.
     identities = {} if brief else {cwd: git_identity(cwd) for cwd in trees}
+
+    def identity(cwd: str) -> tuple[str, str, str]:
+        if cwd not in identities:
+            identities[cwd] = git_identity(cwd)
+        return identities[cwd]
+
+    ci = ci_running(now)
     # git_changes too, but only for the trees whose panes do not show their
     # own: their statusline already says.
     tree_changes: dict[str, str] = {}
@@ -1718,6 +1831,16 @@ def collect_rows(hide: Sequence[str] = (), brief: bool = False) -> list[Row]:
     for pane, harness_agent, role in agent_panes:
         lines = visible_lines(capture_pane(pane.pane_id))
         state = classify(lines)
+        waits = ([shells_phrase(background_shells(lines))]
+                 if state == "waiting" else [])
+        # Any state but these two wins over CI: a pane on a dialog is
+        # blocked whatever runs on its branch.
+        if state in ("done", "waiting") and ci:
+            _project, branch, folder = identity(pane.cwd)
+            if branch in ci.get(folder, ()):
+                state = "waiting"
+                waits.append("CI")
+        waiting_on = ", ".join(waits)
         if brief:
             rows.append(Row(
                 state=state, project="", branch="", target=pane.target,
@@ -1726,6 +1849,7 @@ def collect_rows(hide: Sequence[str] = (), brief: bool = False) -> list[Row]:
                 duration="-", since=None, block="-", weekly="-", age="-",
                 message="", flag=" ",
                 hidden=config.hidden(pane.session, hide),
+                waiting_on=waiting_on,
             ))
             continue
         since = state_seconds(state, lines, now)
@@ -1767,6 +1891,7 @@ def collect_rows(hide: Sequence[str] = (), brief: bool = False) -> list[Row]:
             sandbox=sandbox,
             draft=styled_draft(pane.pane_id, lines),
             started=harness_agent.started_at,
+            waiting_on=waiting_on,
         ))
 
     rows.sort(key=sort_key)
@@ -1838,8 +1963,18 @@ def render(rows: list[Row], color: bool) -> list[str]:
         columns.append(paint(f"up {r.age.rjust(w_age)}", MUTED))
         if show_hidden:
             columns.append(paint("hidden" if r.hidden else " " * 6, MUTED))
-        out.append("  ".join(columns) + "   " + paint(r.message, MUTED))
+        out.append("  ".join(columns) + "   "
+                   + paint(row_message(r), MUTED))
     return out
+
+
+def row_message(row: Row) -> str:
+    """The message column: for a waiting row, what it waits on first."""
+    if not row.waiting_on:
+        return row.message
+    if row.message in ("", "-"):
+        return f"on {row.waiting_on}"
+    return f"on {row.waiting_on} · {row.message}"
 
 
 def render_json(rows: list[Row]) -> str:
@@ -1849,11 +1984,12 @@ def render_json(rows: list[Row]) -> str:
     )
 
 
-# tmux's names for the palette colours STATE_COLOR uses.
+# tmux's names for the colours STATE_COLOR uses.
 TMUX_STATE_COLOR = {
     "blocked": "yellow",
     "interrupted": "magenta",
     "done": "green",
+    "waiting": "colour208",
     "running": "blue",
     "delegated": "cyan",
     "limited": "red",

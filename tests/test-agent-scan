@@ -71,6 +71,20 @@ CLAUDE_IDLE = """● Done. The command slept for 12 seconds and then printed "do
   Total: 7.6M                          Session: 36hr 3m | Block: 59m
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"""
 
+# Background shells, as claude 2.1.346 counts them on its mode line (see
+# tests/fixtures/waiting-state). Only the footer under the input box is
+# read: a transcript naming shells, and a closing line that still says they
+# run after they were ended from the manage list, are history.
+CLAUDE_IDLE_SHELL = CLAUDE_IDLE.replace(
+    "· ← for agents", "· 1 shell · ↓ to manage")
+CLAUDE_SHELLS_QUOTED = CLAUDE_IDLE.replace(
+    "✻ Worked for 15s · done 7:58 PM",
+    "  ⏵⏵ auto mode on · 2 shells · ↓ to manage\n"
+    "  2 shells still running\n"
+    "✻ Worked for 15s · done 7:58 PM")
+CLAUDE_SHELLS_ENDED_IDLE = CLAUDE_IDLE.replace(
+    "done 7:58 PM", "done 7:58 PM · 2 shells still running")
+
 # The spinner is drawn at column 0 and, for the first ~1.5s of a turn, with
 # no elapsed-time parenthetical at all.
 CLAUDE_RUNNING_BARE = """● Reading the file now
@@ -650,6 +664,9 @@ QUOTED_LOWER_KEY_HINTS = CLAUDE_IDLE.replace(
 
 STATE_CASES = (
     ("claude done", CLAUDE_IDLE, "done"),
+    ("claude waiting (a shell on its footer)", CLAUDE_IDLE_SHELL, "waiting"),
+    ("claude done (shells quoted above)", CLAUDE_SHELLS_QUOTED, "done"),
+    ("claude done (shells ended, no turn)", CLAUDE_SHELLS_ENDED_IDLE, "done"),
     ("claude running (bare spinner)", CLAUDE_RUNNING_BARE, "running"),
     ("claude running (timed spinner)", CLAUDE_RUNNING_TIMED, "running"),
     ("claude running (accented verb)", CLAUDE_RUNNING_ACCENTED, "running"),
@@ -1624,6 +1641,116 @@ def git_calls(mod, brief: bool) -> tuple[list[str], list[str]]:
     return changes, calls
 
 
+def ci_rows(mod, brief: bool, files: dict[str, tuple[object, float]],
+            ) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Each pane's (state, waiting_on), and the trees git_identity was asked
+    about, scanning four claude panes of one project, /src/app, while the
+    sidebar's checks folder holds FILES: name -> (content, age in seconds),
+    a str content written as it is."""
+    panes = {
+        "%1": ("/src/app/feat-x", CLAUDE_IDLE),
+        "%2": ("/src/app/main", CLAUDE_IDLE),
+        "%3": ("/src/app/feat-x-2", CLAUDE_WAITING_EDIT),
+        "%4": ("/src/app/feat-x-3", CLAUDE_IDLE_SHELL),
+    }
+    branches = {"/src/app/feat-x": "feat/x", "/src/app/main": "main",
+                "/src/app/feat-x-2": "feat/x", "/src/app/feat-x-3": "feat/x"}
+    tmux_panes = [mod.Pane(pane_id, "s", str(i), "0", 100 + i, cwd)
+                  for i, (pane_id, (cwd, _)) in enumerate(panes.items())]
+    info = {pane.pid: ("claude", ["claude"], 0.0) for pane in tmux_panes}
+    asked: list[str] = []
+
+    def identity(cwd: str) -> tuple[str, str, str]:
+        asked.append(cwd)
+        return "app", branches[cwd], "/src/app"
+
+    real = (mod.list_panes, mod.process_snapshot, mod.capture_pane,
+            mod.git_identity)
+    saved = os.environ.get("XDG_STATE_HOME")
+    with tempfile.TemporaryDirectory() as state:
+        os.environ["XDG_STATE_HOME"] = state
+        folder = Path(state) / "agent-sidebar" / "checks"
+        folder.mkdir(parents=True)
+        now = time.time()
+        for name, (content, age) in files.items():
+            path = folder / name
+            path.write_text(content if isinstance(content, str)
+                            else json.dumps(content))
+            os.utime(path, (now - age, now - age))
+        mod.list_panes = lambda: tmux_panes
+        mod.process_snapshot = lambda: (info, {})
+        mod.capture_pane = lambda pane_id, styled=False: panes[pane_id][1]
+        mod.git_identity = identity
+        try:
+            rows = mod.collect_rows(brief=brief)
+        finally:
+            (mod.list_panes, mod.process_snapshot, mod.capture_pane,
+             mod.git_identity) = real
+            if saved is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = saved
+    return {r.pane_id: (r.state, r.waiting_on) for r in rows}, asked
+
+
+CI_FRESH = {"project_dir": "/src/app", "running": ["feat/x"]}
+CI_WANT = {"%1": ("waiting", "CI"), "%2": ("done", ""),
+           "%3": ("blocked", ""), "%4": ("waiting", "1 shell, CI")}
+CI_NONE = {"%1": ("done", ""), "%2": ("done", ""), "%3": ("blocked", ""),
+           "%4": ("waiting", "1 shell")}
+
+
+def waiting_checks(mod) -> list[tuple[str, bool, str]]:
+    """The waiting state beyond the screen alone: CI from the sidebar's
+    checks folder, and how a waiting row reads."""
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(name: str, got: object, want: object) -> None:
+        checks.append((name, got == want, f"want={want!r} got={got!r}"))
+
+    got, _ = ci_rows(mod, False, {"a.json": (CI_FRESH, 0)})
+    check("CI: idle on the branch waits; blocked wins", got, CI_WANT)
+    got, _ = ci_rows(mod, True, {"a.json": (CI_FRESH, 0)})
+    check("CI: the status bar counts it too", got, CI_WANT)
+    got, _ = ci_rows(mod, False, {"a.json": (CI_FRESH, 9 * 60)})
+    check("CI: nine minutes old is still believed", got, CI_WANT)
+    got, _ = ci_rows(mod, False, {"a.json": (CI_FRESH, 10 * 60)})
+    check("CI: ten minutes old is not", got, CI_NONE)
+    got, _ = ci_rows(mod, False, {
+        "a.json": ("{not json", 0),
+        "b.json": (["feat/x"], 0),
+        "c.json": ({"project_dir": "/src/app", "running": "feat/x"}, 0),
+        "d.partial": (CI_FRESH, 0),
+        "e.json": ({"project_dir": "/src/other", "running": ["feat/x"]}, 0),
+    })
+    check("CI: broken, half-written and other files are passed over",
+          got, CI_NONE)
+    _, asked = ci_rows(mod, True, {})
+    check("CI: none, and the status bar asks git nothing", asked, [])
+    got, asked = ci_rows(mod, True, {
+        "a.json": ({"project_dir": "/src/app", "running": []}, 0)})
+    check("CI: none running, and it asks git nothing either",
+          (got, asked), (CI_NONE, []))
+    _, asked = ci_rows(mod, True, {"a.json": (CI_FRESH, 0)})
+    check("CI: some, and it asks only of trees with idle panes",
+          sorted(set(asked)),
+          ["/src/app/feat-x", "/src/app/feat-x-3", "/src/app/main"])
+
+    def message(waiting_on: str, said: str) -> str:
+        return mod.row_message(row(waiting_on=waiting_on, message=said))
+
+    check("table: a waiting row says on what first",
+          message("2 shells", "Tests started."), "on 2 shells · Tests started.")
+    check("table: and only that when it said nothing",
+          message("CI", "-"), "on CI")
+    check("table: any other row its message", message("", "hi"), "hi")
+    seconds = mod.state_seconds(
+        "waiting", mod.visible_lines(CLAUDE_IDLE_SHELL), NOW)
+    check("duration: waiting since its turn closed",
+          mod.state_duration("waiting", seconds), "3h36m")
+    return checks
+
+
 def git(cwd: Path, *args: str) -> str:
     """Run git with an identity and none of the user's hooks or signing."""
     return subprocess.run(
@@ -2060,7 +2187,13 @@ def main() -> int:
     print(f"{'ok  ' if ok else 'FAIL'}  pane     {'the status bar leaves it out':36} "
           f"{'ok' if ok else f'want={shown} got={status_bar!r}'}")
 
-    total = (len(STATE_CASES) + len(SHAPE_CASES) + len(CONTEXT_CASES) + len(DRAFT_CASES) + len(STYLED_DRAFT_CASES)
+    waiting = waiting_checks(mod)
+    for name, ok, detail in waiting:
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'}  waiting  {name:36} "
+              f"{'ok' if ok else detail}")
+
+    total = (len(waiting) + len(STATE_CASES) + len(SHAPE_CASES) + len(CONTEXT_CASES) + len(DRAFT_CASES) + len(STYLED_DRAFT_CASES)
              + len(STYLED_CODEX_CASES)
              + len(AGE_CASES)
              + len(BLOCK_CASES) + len(COLOR_CASES) + len(DURATION_CASES)
