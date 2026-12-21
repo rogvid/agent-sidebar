@@ -169,7 +169,9 @@ lock() {
 }
 
 # The lines of a JSONL file as one JSON array, skipping any that are not a
-# JSON object.
+# JSON object. Hand it to jq on stdin or, for a second file, as
+# --slurpfile NAME <(slurp FILE), which makes it $NAME[0]: these files only
+# grow, and Linux takes no argument over 128 KB, as --argjson would need.
 slurp() {
     if [[ -f "$1" ]]; then
         jq -cnR '[inputs | fromjson? | select(type == "object")]' "$1"
@@ -426,9 +428,9 @@ reply() {
 # The queued messages, oldest first: to be pushed, not delivered yet, and
 # younger than patience.
 queued() {
-    slurp "${log_file}" | jq -c --argjson delivered "$(slurp "${delivered_file}")" \
+    slurp "${log_file}" | jq -c --slurpfile delivered <(slurp "${delivered_file}") \
         --argjson since "$(($(date +%s) - patience))" '
-        (reduce $delivered[] as $mark ({}; .[$mark.id | tostring] = true)) as $done
+        (reduce $delivered[0][] as $mark ({}; .[$mark.id | tostring] = true)) as $done
         | map(select(.push == true and (.time | fromdateiso8601? // 0) >= $since
             and ($done[.id | tostring] | not)))'
 }
@@ -457,10 +459,10 @@ nudge() {
 }
 
 # jq: whether the sender of queued message . is due to be told it still
-# waits, by $due (the latest time it can have been sent) and $told (the
-# ids whose senders were, as keys).
+# waits, by $due (the latest time it can have been sent) and $told[0]
+# (the ids whose senders were, as keys).
 # shellcheck disable=SC2016
-readonly owed='(.time | fromdateiso8601) <= $due and ($told[.id | tostring] | not)'
+readonly owed='(.time | fromdateiso8601) <= $due and ($told[0][.id | tostring] | not)'
 
 # Set told and due, for owed.
 deadlines() {
@@ -475,7 +477,7 @@ pending() {
     sessions="$(tmux list-sessions -F '#{session_name}' 2>/dev/null |
         jq -cR '[., inputs]')" || return 0
     queued | jq -c --argjson sessions "${sessions}" \
-        --argjson told "${told}" --argjson due "${due}" \
+        --slurpfile told <(printf '%s' "${told}") --argjson due "${due}" \
         ".[] | select((.to.session | IN(\$sessions[])) or ${owed})"
 }
 
@@ -497,7 +499,7 @@ deliver_queued() {
             nudge "${message}" "$(jq -r .wait <<<"${routed}")" "${rows}"
         fi
     done 3< <(pending | route "${rows}" |
-        jq -c --argjson told "${told}" --argjson due "${due}" \
+        jq -c --slurpfile told <(printf '%s' "${told}") --argjson due "${due}" \
             "select(.pane or (.message | ${owed}))")
 }
 
@@ -607,7 +609,7 @@ readonly mine='
 '
 
 inbox() {
-    local unread=0 mark=0 json=0 who="" messages reads
+    local unread=0 mark=0 json=0 who="" messages
     while (($#)); do
         case "$1" in
         --unread) unread=1 ;;
@@ -621,12 +623,11 @@ inbox() {
     mailbox "${who}"
 
     if ((mark)); then lock; else lock -s; fi
-    reads="$(slurp "${read_file}")"
     messages="$(slurp "${log_file}" | jq -c \
         --arg pane "${mail_pane}" --arg session "${mail_session}" \
         --argjson live "${mail_live}" \
-        --argjson reads "${reads}" --argjson unread "${unread}" "
-        ([\$reads[].id]) as \$read
+        --slurpfile reads <(slurp "${read_file}") --argjson unread "${unread}" "
+        ([\$reads[0][].id]) as \$read
         | map(select(${mine}))
         | map(.unread = (.id | IN(\$read[]) | not))
         | if \$unread == 1 then map(select(.unread)) else . end")"

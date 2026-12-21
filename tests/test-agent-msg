@@ -573,6 +573,38 @@ agent-msg deliver
 check "a message queued for more than a day is not pasted" \
     same "$(got "${worker}" "${skip}")" ""
 
+# --- state files past what one argument holds ---
+
+# Linux takes no single argument over 128 KB, and these files only grow. In a
+# log of its own: 1 MB of rows in each, as agent-msg writes them, for ids no
+# message here gets.
+large="${scratch}/large"
+mkdir -p "${large}/agent-sidebar"
+jq -nc 'range(100000; 121000) | {id: ., time: "2026-12-21T06:14:30Z", by: "%4"}' \
+    >"${large}/agent-sidebar/messages-read.jsonl"
+jq -nc 'range(100000; 121000) | {id: ., time: "2026-12-21T06:14:19Z", pane: "%4"}' |
+    tee "${large}/agent-sidebar/messages-delivered.jsonl" \
+        >"${large}/agent-sidebar/messages-nudged.jsonl"
+check "the read file is over 1 MB" \
+    test "$(wc -c <"${large}/agent-sidebar/messages-read.jsonl")" -gt 1048576
+waiting="$(start app-large 'claude draft')"
+wait_for "${waiting}" 'half a thought'
+XDG_STATE_HOME="${large}" msg send "${waiting}" "past the limit" >/dev/null
+in_large() { XDG_STATE_HOME="${large}" TMUX_PANE="${waiting}" agent-msg "$@" 2>&1 || true; }
+check "inbox --unread lists an unread message however large the read file" \
+    has "$(in_large inbox --unread)" "past the limit"
+check "and --mark-read lists it once more" \
+    has "$(in_large inbox --unread --mark-read)" "past the limit"
+check "having marked it read" \
+    same "$(tail -n 1 "${large}/agent-sidebar/messages-read.jsonl" | jq -c '[.id, .by]')" "[1,\"${waiting}\"]"
+check "so it is no longer unread" \
+    same "$(in_large inbox --unread)" "no unread messages for ${waiting}"
+t respawn-pane -k -t "${waiting}" claude
+wait_gone "${waiting}" 'half a thought'
+wait_for "${waiting}" '❯'
+check "deliver says nothing went wrong, however large its files" same "$(in_large deliver)" ""
+check "and pastes the queued message" has "$(got "${waiting}")" "past the limit"
+
 AGENT_MSG_INTERVAL=0.2 agent-msg deliver --watch &
 watcher=$!
 sleep 0.5
