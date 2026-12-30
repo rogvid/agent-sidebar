@@ -574,9 +574,17 @@ def client_sessions() -> list[str]:
     return p.stdout.split() if p.returncode == 0 else []
 
 
-def session_path(name: str) -> str:
-    p = tmux("display-message", "-p", "-t", f"={name}:", "#{pane_current_path}")
-    return p.stdout.strip()
+def pane_folders(name: str) -> list[str]:
+    p = tmux("list-panes", "-s", "-t", f"={name}", "-F", "#{pane_current_path}")
+    return p.stdout.splitlines() if p.returncode == 0 else []
+
+
+def panes_in(name: str, *folders: Path) -> bool:
+    """Whether session name's panes are in these folders, one each. A new pane
+    is in the tmux server's own folder, or in none, until its process has
+    changed to the one it was given, so this waits for that."""
+    expected = sorted(str(folder) for folder in folders)
+    return wait_until(lambda: sorted(pane_folders(name)) == expected)
 
 
 def new_session(name: str, cwd: Path) -> None:
@@ -1299,8 +1307,8 @@ def add_command():
     session = c4.session(c4.folder("feat/t"))
     check("add -t inside tmux switches the client to the new worktree's session",
           r.code == 0 and wait_until(lambda: client_sessions() == [session])
-          and session_path(session) == str(c4.folder("feat/t")),
-          r.desc() + f" clients={client_sessions()}")
+          and panes_in(session, c4.folder("feat/t")),
+          r.desc() + f" clients={client_sessions()} panes={pane_folders(session)}")
     kill_tmux()
 
 
@@ -1353,8 +1361,8 @@ def switch_command():
     r = wt("switch", "feat/one", cwd=c.main, env=inside | recording_shell())
     check("switch inside tmux creates the worktree's session in its folder",
           r.code == 0 and wait_until(lambda: c.session(one) in sessions())
-          and session_path(c.session(one)) == str(one),
-          r.desc() + f" sessions={sorted(sessions())}")
+          and panes_in(c.session(one), one),
+          r.desc() + f" sessions={sorted(sessions())} panes={pane_folders(c.session(one))}")
     check("and switches the client to it",
           wait_until(lambda: client_sessions() == [c.session(one)]) and shell_calls() == [],
           f"clients={client_sessions()} shell={shell_calls()}")
@@ -1374,7 +1382,7 @@ def switch_command():
     run_in_host_pane(command("switch", "-t", "feat/two"), c.main, status)
     check("switch -t outside tmux attaches to the worktree's session",
           wait_until(lambda: client_sessions() == [c.session(two)], timeout=20)
-          and session_path(c.session(two)) == str(two),
+          and panes_in(c.session(two), two),
           f"clients={client_sessions()} sessions={sorted(sessions())}"
           f" status={status.read_text().strip() if status.exists() else 'running'}")
     kill_tmux()
@@ -1558,7 +1566,7 @@ def remove_command():
           r.desc() + f" sessions={sorted(sessions())}")
     check("an attached client is moved to the main checkout's session first",
           wait_until(lambda: client_sessions() == ["app"])
-          and session_path("app") == str(c.main),
+          and panes_in("app", c.main),
           f"clients={client_sessions()} sessions={sorted(sessions())}")
     q = c.add_wt("feat/tmux-detached")
     new_session(c.session(q), q)
@@ -2200,9 +2208,10 @@ def session_collisions():
     r = wt("switch", "gateway", cwd=api.main, env=inside | recording_shell())
     check("switch opens that session in the worktree, not the other project's",
           r.code == 0 and wait_until(lambda: client_sessions() == [name])
-          and session_path(name) == str(gateway)
-          and session_path("api-gateway") == str(other.main),
-          r.desc() + f" clients={client_sessions()} sessions={sorted(sessions())}")
+          and panes_in(name, gateway)
+          and panes_in("api-gateway", other.main),
+          r.desc() + f" clients={client_sessions()} sessions={sorted(sessions())}"
+          f" panes={pane_folders(name)}")
     r = wt("switch", "main", cwd=gateway, env=inside)
     r = wt("switch", "gateway", cwd=api.main, env=inside)
     check("and reuses it next time",
@@ -2217,7 +2226,7 @@ def session_collisions():
           r.code == 0 and wait_until(lambda: name not in sessions()),
           r.desc() + f" sessions={sorted(sessions())}")
     check("and leaves the other project's session alone",
-          "api-gateway" in sessions() and session_path("api-gateway") == str(other.main),
+          "api-gateway" in sessions() and panes_in("api-gateway", other.main),
           f"sessions={sorted(sessions())}")
 
     # tmux-resurrect starts a restored session in its first pane's saved
@@ -2239,13 +2248,17 @@ def session_collisions():
     new_session("api-restored", api.project)
     tmux("respawn-pane", "-k", "-c", str(restored), "-t", "=api-restored:")
     tmux("split-window", "-d", "-c", str(restored / "src"), "-t", "=api-restored:")
+    moved = panes_in("api-restored", restored, restored / "src")
     r = wt("session", str(restored), cwd=api.main)
     check("a session whose panes are all in the worktree is the worktree's",
-          r.out.split("\t")[0] == "api-restored", r.desc())
+          moved and r.out.split("\t")[0] == "api-restored",
+          r.desc() + f" panes={pane_folders('api-restored')}")
     tmux("split-window", "-d", "-c", str(other.main), "-t", "=api-restored:")
+    moved = panes_in("api-restored", restored, restored / "src", other.main)
     r = wt("session", str(restored), cwd=api.main)
     check("but not once one of them is somewhere else",
-          r.out.split("\t")[0] == "api-restored-2", r.desc())
+          moved and r.out.split("\t")[0] == "api-restored-2",
+          r.desc() + f" panes={pane_folders('api-restored')}")
     r = wt("remove", "-f", "--no-fetch", "restored", cwd=api.main)
     check("and remove leaves that one alone",
           r.code == 0 and "api-restored" in sessions(), r.desc() + f" sessions={sorted(sessions())}")
@@ -2258,12 +2271,12 @@ def session_collisions():
     inside = inside_tmux_env("home")
     r = wt("switch", "gateway2", cwd=api.main, env=inside)
     first = r.code == 0 and wait_until(lambda: client_sessions() == ["api-gateway"]) \
-        and session_path("api-gateway") == str(gateway)
+        and panes_in("api-gateway", gateway)
     r = wt("switch", "main", cwd=other.main, env=inside)
     check("a project whose main session name is taken gets another one",
           first and r.code == 0 and wait_until(lambda: len(sessions()) == 3)
-          and session_path("api-gateway") == str(gateway)
-          and any(session_path(n) == str(other.main) for n in sessions()),
+          and panes_in("api-gateway", gateway)
+          and wait_until(lambda: any(pane_folders(n) == [str(other.main)] for n in sessions())),
           r.desc() + f" sessions={sorted(sessions())}")
     kill_tmux()
 
