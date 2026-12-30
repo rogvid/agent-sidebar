@@ -249,10 +249,10 @@ Rules:
   Only the person at that pane may answer it, so agent-msg types nothing into it: nothing was sent, logged or queued.
   Tell the person you work for that it is waiting, and send again once it is answered.
   ```
-  Tell the user now, naming the session, the pane and the dialog, and send again once they have answered it.
+  Tell the user now, naming the project, the branch and the dialog, and send again once they have answered it.
 - A reply to a message sent from a pane that runs no agent, such as a shell, is only logged; they read it with `agent-msg inbox`.
 - **Queued is handled.** Do not send it again, and do not get round the queue or a refusal with raw tmux: a blocked pane's dialog is not yours to answer.
-- **Tell the user what a queue is waiting on them for.** When a message waits because its pane is blocked on a dialog, or is gone with no agent in its session to take it, tell the user now, naming the session, the pane and the reason: only they can clear it. Unsent text in a pane's input means someone is writing there, most likely the user, so only mention it. Tell them again when a note says it still waits, and say what the wait holds up for you.
+- **Tell the user what a queue is waiting on them for.** When a message waits because its pane is blocked on a dialog, or is gone with no agent in its session to take it, tell the user now, naming the project, the branch and the reason: only they can clear it. The sidebar shows them projects and branches, never pane ids. Unsent text in a pane's input means someone is writing there, most likely the user, so only mention it. Tell them again when a note says it still waits, and say what the wait holds up for you.
 - If `send` or `reply` says no `agent-msg deliver --watch` is running, the plugin is not loaded; tell the user, since queued messages then wait in the inbox.
 - **Do not reply just to acknowledge.** A reply wakes its receiver, so `ok`, `thanks` and `noted` cost a turn and invite one back. Reply when you are asked something, or when the answer is the result the sender is waiting on.
 - After sending something that wants an answer, end your turn: the reply is pasted into your pane when it comes.
