@@ -73,8 +73,11 @@ set -g @agent-sidebar-status off    # leave status-right alone (default: the age
 The status bar shows one coloured count per agent state, most urgent first, so you see an agent waiting for you while the sidebar is closed.
 A theme plugin that sets `status-right` itself replaces it if the theme loads after agent-sidebar: list agent-sidebar after the theme, or turn the option off and put `#(agent-scan --tmux)` in your own `status-right`.
 
-Everything else is in `~/.config/agent-sidebar/config.toml`: the sessions to leave out, the harnesses offered for a new worktree, the sidebar's width, the background the colours are drawn for.
+Everything else is in `~/.config/agent-sidebar/config.toml`: the sessions to leave out, the harnesses offered for a new worktree, the sidebar's width, the background the colours are drawn for, the owners whose repositories Claude Code may trust.
 [`config.example.toml`](config.example.toml) lists every setting at its default, and `agent-sidebar-config check` says what is wrong with the file.
+
+Claude Code asks "Trust this repository?" once per repository, and an agent started in a new worktree stops there.
+With `trust = ["github.com/me"]` in the config file, `n` and `agent-sidebar-tmux spawn` answer it for repositories whose `origin` belongs to that owner; any other still asks.
 
 ## Using it
 
@@ -128,6 +131,7 @@ All of them are in `bin/`: the plugin puts it on the `PATH` of tmux's keys and h
 | `agent-sidebar-config` | Reads and checks the settings file |
 | `agent-sidebar-setup` | The setup above |
 | `git-wt` | Git worktrees laid out one folder per branch, each with its own tmux session |
+| `claude-trust-repo` | Has Claude Code trust a project whose owner the `trust` setting lists |
 | `git-projects` | Lists your git repositories, most recently used first |
 | `claude-worktree-create` | Claude Code's `WorktreeCreate` hook, through `git-wt` |
 

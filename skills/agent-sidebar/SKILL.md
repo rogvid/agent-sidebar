@@ -416,6 +416,7 @@ Every setting is optional, and so is the file.
 | `yolo` | `AGENT_SIDEBAR_YOLO` | `git config agent-sidebar.yolo` | sidebar | Default of the yolo checkbox; the variable's `0`/`false`/`no`/`off` turn it off (default on) |
 | `width` | `AGENT_SIDEBAR_WIDTH` | - | `agent-sidebar-tmux` | Sidebar width in columns (default `36`) |
 | `command` | `AGENT_SIDEBAR_COMMAND` | - | `agent-sidebar-tmux` | Command run in the sidebar pane (default `agent-sidebar`) |
+| `trust` | - | - | `agent-sidebar-tmux` | Owners (`github.com/me`) whose repositories Claude trusts when `spawn` or the dialog starts it there, matched on `origin` (default `[]`: Claude asks). Only the user adds to it |
 
 Precedence, first wins: per-project git config > variable > file > default.
 The git config keys only affect the dialog; `agent-sidebar-tmux new-worktree` and `spawn` without HARNESS use the variable, then the file.
@@ -435,7 +436,9 @@ agent-sidebar-config path           # where the file is
 
 - Outside tmux, `tmux` commands (and `agent-scan`) talk to the default server. A server on another socket (`-L`/`-S`) is only reached with `TMUX` set to it: `TMUX="$(tmux -L name display-message -p '#{socket_path},#{pid},0')"`.
 - `$TMUX_PANE` is your own pane id.
-- `claude` in a folder that neither it nor a parent was trusted in first asks whether to trust it, and Enter picks "No, exit". Worktrees inside a project folder that was trusted inherit that trust.
+- `claude` in a folder that neither it nor a parent was trusted in first asks whether to trust it, and Enter picks "No, exit".
+  In a git repository only that repository's own trust counts, not a parent folder's. All worktrees of a `git-wt` project share one answer, kept under the project's `.bare` folder.
+  `spawn` answers it for owners in the `trust` setting. A worker in any other repository stops at `Trust this repository?` until the user answers: tell them, and do not trust it for them.
 - `tmux display-message -p -t "%42" '#{pane_current_path}'` gives a pane's cwd.
 - `agent-sidebar-tmux follow` is lock-guarded because hooks fire in bursts. Do not call it in a loop.
 - A popup that attaches a nested client is a second client; the sidebar ignores server-spawned clients when deciding which window you are viewing.

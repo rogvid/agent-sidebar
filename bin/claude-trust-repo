@@ -1,0 +1,204 @@
+#!/usr/bin/env -S uv run --script
+# vim: set ft=python:
+# -*- mode: python -*-
+# language: python
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""claude-trust-repo - answer Claude Code's "Trust this repository?" for
+your own repositories, before Claude starts in one.
+
+Claude asks once per repository, and a worker started in the background
+stops there before it has read its brief. In a git-wt project Claude keeps
+the answer under the project's .bare folder: trusting the project folder,
+or one above it, does not count (seen on Claude Code 2.1.358).
+
+DIR is a git-wt project's folder. It is trusted when its `origin` belongs
+to an owner the `trust` setting lists (see agent-sidebar-config), the way
+Claude Code's documentation says to do it by hand: projects[<repository>]
+.hasTrustDialogAccepted in .claude.json, in CLAUDE_CONFIG_DIR or else your
+home. Any other repository is left alone, so Claude asks.
+
+Where origin points is your clone's own setting: nothing a repository's
+files or branches hold can change it.
+
+Usage: claude-trust-repo DIR
+
+Exits 0 whether it had to trust the repository or not, and 1 with the
+reason when it should have and could not. Claude then asks, as before.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+# How long to wait for a Claude that is writing the file.
+LOCK_WAIT = 5.0
+# Only transports that prove who the server is: http:// and git:// do not.
+URL = re.compile(
+    r"(?:https|ssh)://(?:[\w.~%+-]+(?::[^@/\s\\]*)?@)?(?P<host>[\w.-]+)(?::\d+)?"
+    r"/(?P<path>[\w./~-]+)",
+    re.ASCII,
+)
+SCP = re.compile(r"(?:[\w.-]+@)?(?P<host>[\w.-]+):(?P<path>[\w./~-]+)", re.ASCII)
+
+
+class TrustError(Exception):
+    """The repository could not be trusted; the message says why."""
+
+
+def trusted_owners() -> list[str]:
+    script = Path(__file__).resolve().parent / "agent-sidebar-config"
+    loader = importlib.machinery.SourceFileLoader(
+        "agent_sidebar_config", str(script))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    # No __pycache__ beside the tools.
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module.get("trust")
+
+
+def address(url: str) -> list[str] | None:
+    """A remote's host, owner and name, lower case; None for one that does
+    not name all three plainly."""
+    match = URL.fullmatch(url) or SCP.fullmatch(url)
+    if match is None:
+        return None
+    path = match["path"].strip("/").removesuffix(".git")
+    parts = [match["host"], *path.split("/")]
+    if len(parts) < 3 or any(part in ("", ".", "..") for part in parts):
+        return None
+    return [part.lower() for part in parts]
+
+
+def is_own(url: str, owners: Iterable[str]) -> bool:
+    """Whether url is under one of owners, whole names compared:
+    github.com/me covers github.com/me/app, not github.com/meow/app."""
+    parts = address(url)
+    if parts is None:
+        return False
+    for owner in owners:
+        wanted = owner.lower().strip("/").split("/")
+        # A host alone would trust everyone on it.
+        if len(wanted) >= 2 and parts[: len(wanted)] == wanted:
+            return True
+    return False
+
+
+def origin(bare: Path) -> str:
+    """origin's address, as git would fetch from it."""
+    # A git hook's GIT_DIR would answer for another repository.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    proc = subprocess.run(
+        ["git", f"--git-dir={bare}", "remote", "get-url", "origin"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def state_file(env: Mapping[str, str] = os.environ) -> Path:
+    folder = env.get("CLAUDE_CONFIG_DIR")
+    return (Path(folder) if folder else Path.home()) / ".claude.json"
+
+
+def read(file: Path) -> dict[str, Any]:
+    try:
+        state = json.loads(file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise TrustError(f"{file} is not there: has Claude run yet?") from None
+    except (OSError, ValueError) as error:
+        raise TrustError(f"cannot read {file}: {error}") from None
+    if not isinstance(state, dict) or not isinstance(
+        state.get("projects", {}), dict
+    ):
+        raise TrustError(f"{file} is not laid out as expected")
+    return state
+
+
+def is_trusted(state: Mapping[str, Any], key: str) -> bool:
+    entry = state.get("projects", {}).get(key)
+    return isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
+
+
+def write(file: Path, state: Mapping[str, Any]) -> None:
+    """Replace the file in one step, so nobody reads half of it."""
+    target = file.resolve()
+    handle, name = tempfile.mkstemp(prefix=".claude.json.tmp.", dir=target.parent)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(state, out, indent=2, ensure_ascii=False)
+            os.fchmod(out.fileno(), target.stat().st_mode & 0o777)
+        os.replace(name, target)
+    except BaseException:
+        os.unlink(name)
+        raise
+
+
+def trust(file: Path, key: str) -> bool:
+    """Mark key trusted; False when it already was."""
+    if is_trusted(read(file), key):
+        return False
+    # The lock Claude itself takes around each write: a folder of this name.
+    lock = Path(f"{file}.lock")
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                raise TrustError(f"{lock} is held by another program") from None
+            time.sleep(0.05)
+    try:
+        # Read again: it may have changed while waiting for the lock.
+        state = read(file)
+        entry = state.setdefault("projects", {}).setdefault(key, {})
+        if not isinstance(entry, dict):
+            raise TrustError(f"{file} is not laid out as expected")
+        entry["hasTrustDialogAccepted"] = True
+        write(file, state)
+    finally:
+        lock.rmdir()
+    return True
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help", "help"):
+        assert __doc__
+        print(__doc__.strip())
+        return 0
+    if len(args) != 1:
+        print("Usage: claude-trust-repo DIR", file=sys.stderr)
+        return 2
+    bare = (Path(args[0]) / ".bare").resolve()
+    owners = trusted_owners()
+    if not owners or not is_own(origin(bare), owners):
+        return 0
+    try:
+        if trust(state_file(), str(bare)):
+            print(f"claude-trust-repo: trusted {bare} for Claude, as your"
+                  " trust setting says", file=sys.stderr)
+    except (TrustError, OSError, ValueError) as error:
+        print(f"claude-trust-repo: Claude will ask whether to trust {bare}:"
+              f" {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
