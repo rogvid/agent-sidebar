@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -160,6 +161,31 @@ def main() -> int:
                out.returncode == 1 and not trusted() and lock.is_dir()
                and "Claude will ask" in out.stderr, repr(out))
         lock.rmdir()
+
+        # Suspended while holding the lock, until Claude took it over.
+        # A state file this large keeps it at work long enough to catch.
+        state.write_text(json.dumps({"fill": ["x" * 50] * 400_000}))
+        proc = subprocess.Popen([str(SCRIPT), str(project)], env=env,
+                                stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        deadline = time.monotonic() + 20
+        while not lock.is_dir() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        os.killpg(proc.pid, signal.SIGSTOP)
+        caught = lock.is_dir()
+        if caught:
+            lock.rename(home / "old-lock")
+            lock.mkdir()
+        state.write_text('{"written": "by Claude"}')
+        os.killpg(proc.pid, signal.SIGCONT)
+        _, err = proc.communicate(timeout=30)
+        report("does not write over Claude after losing the lock",
+               caught and proc.returncode == 1 and "lost the lock" in err
+               and state.read_text() == '{"written": "by Claude"}',
+               f"caught={caught} {err!r}")
+        report("and leaves Claude's lock alone", lock.is_dir())
+        if lock.is_dir():
+            lock.rmdir()
 
         for name, text in (("broken", "{"), ("odd", '{"projects": []}')):
             state.write_text(text)

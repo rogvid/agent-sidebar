@@ -70,8 +70,7 @@ OWNER = re.compile(r"[\w.-]+(/[\w.~-]+)+", re.ASCII)
 # Settings that take one of a few words.
 CHOICES = {"background": ("auto", "dark", "light")}
 # hide has no variable: it names sessions, and which sessions are yours is
-# a thing to write down once, not to export. Nor has trust: a project's own
-# environment (mise, direnv) could otherwise add to it.
+# a thing to write down once, not to export. The same goes for trust.
 VARIABLES = {
     "harnesses": "AGENT_SIDEBAR_HARNESSES",
     "agent": "AGENT_SIDEBAR_AGENT",

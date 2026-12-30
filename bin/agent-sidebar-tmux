@@ -692,11 +692,15 @@ account_env() {
 }
 
 # Before COMMAND starts in a worktree of PROJECT: have Claude trust a
-# repository of an owner the trust setting lists, on the account in
-# `session_env`. When that fails Claude asks, so the agent starts anyway.
+# repository of an owner the trust setting lists, on the account the new
+# session gets: `session_env`'s, or else tmux's own. When that fails Claude asks, so the agent starts anyway.
 trust_project() {
     local command="$1" project="$2" harness entry
     local -a login=(-u CLAUDE_CONFIG_DIR)
+    entry="$(tmux show-environment -g CLAUDE_CONFIG_DIR 2>/dev/null || true)"
+    if [[ "${entry}" == CLAUDE_CONFIG_DIR=* ]]; then
+        login=("${entry}")
+    fi
     read -r harness _ <<<"${command}"
     if [[ "$(basename "${harness:-none}")" != claude ]]; then
         return 0

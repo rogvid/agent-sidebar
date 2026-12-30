@@ -527,6 +527,13 @@ act spawn "${agent}" feat/own-work claude --account work >/dev/null
 check "spawn trusts it on the account it starts" \
     trusted_at_start "${project}/feat-own-work"
 untrust
+# tmux's own environment picks the account when nothing else does.
+t set-environment -g CLAUDE_CONFIG_DIR "${home}/.claude-work"
+act spawn "${agent}" feat/own-global claude >/dev/null
+t set-environment -gu CLAUDE_CONFIG_DIR
+check "spawn trusts it on the account tmux's environment names" \
+    trusted_at_start "${project}/feat-own-global"
+untrust
 act new-worktree "${agent}" feat/own-dialog claude
 check "the sidebar's new worktree is trusted too" \
     trusted_at_start "${project}/feat-own-dialog"

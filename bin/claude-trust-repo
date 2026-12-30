@@ -40,12 +40,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 # How long to wait for a Claude that is writing the file.
 LOCK_WAIT = 5.0
+# Claude takes over a lock left untouched for 10 seconds. Write only well
+# within that: this may have been suspended while holding it.
+LOCK_HOLD = 5.0
 # Only transports that prove who the server is: http:// and git:// do not.
 URL = re.compile(
     r"(?:https|ssh)://(?:[\w.~%+-]+(?::[^@/\s\\]*)?@)?(?P<host>[\w.-]+)(?::\d+)?"
@@ -134,14 +137,19 @@ def is_trusted(state: Mapping[str, Any], key: str) -> bool:
     return isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
 
 
-def write(file: Path, state: Mapping[str, Any]) -> None:
-    """Replace the file in one step, so nobody reads half of it."""
+def write(
+    file: Path, state: Mapping[str, Any], still_ours: Callable[[], bool]
+) -> None:
+    """Replace the file in one step, so nobody reads half of it, unless the
+    lock was lost meanwhile."""
     target = file.resolve()
     handle, name = tempfile.mkstemp(prefix=".claude.json.tmp.", dir=target.parent)
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
             json.dump(state, out, indent=2, ensure_ascii=False)
             os.fchmod(out.fileno(), target.stat().st_mode & 0o777)
+        if not still_ours():
+            raise TrustError(f"lost the lock on {file}")
         os.replace(name, target)
     except BaseException:
         os.unlink(name)
@@ -163,6 +171,15 @@ def trust(file: Path, key: str) -> bool:
             if time.monotonic() > deadline:
                 raise TrustError(f"{lock} is held by another program") from None
             time.sleep(0.05)
+    mine = lock.stat().st_ino
+    taken = time.time()
+
+    def ours() -> bool:
+        try:
+            return lock.stat().st_ino == mine
+        except FileNotFoundError:
+            return False
+
     try:
         # Read again: it may have changed while waiting for the lock.
         state = read(file)
@@ -170,9 +187,11 @@ def trust(file: Path, key: str) -> bool:
         if not isinstance(entry, dict):
             raise TrustError(f"{file} is not laid out as expected")
         entry["hasTrustDialogAccepted"] = True
-        write(file, state)
+        write(file, state,
+              lambda: time.time() - taken < LOCK_HOLD and ours())
     finally:
-        lock.rmdir()
+        if ours():
+            lock.rmdir()
     return True
 
 
