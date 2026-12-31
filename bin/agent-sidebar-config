@@ -21,11 +21,13 @@ Every setting is optional, and so is the file:
   background the background the state colours are drawn for: dark,
              light, or auto, the background the sidebar's terminal
              reports when the sidebar starts (dark if it reports none)
+  trust      whose repositories Claude is told to trust before an agent is
+             started in one, each host/owner, such as github.com/me
 
 For each setting the first of these that has it wins: the project's
 `git config agent-sidebar.harness` / `agent-sidebar.yolo` (agent and yolo,
 in the sidebar's dialog only), its AGENT_SIDEBAR_<NAME> variable (not
-hide), the file, the default.
+hide or trust), the file, the default.
 
 A file that is not valid TOML, or that has a key or a type this does not
 know, is ignored as a whole rather than half applied: everything falls back
@@ -44,6 +46,7 @@ Usage: agent-sidebar-config get NAME...   each setting, one a line
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -60,11 +63,14 @@ DEFAULTS: dict[str, Any] = {
     "width": 36,
     "command": "agent-sidebar",
     "background": "auto",
+    "trust": [],
 }
+# An entry of trust: a host and at least an owner, no wildcards.
+OWNER = re.compile(r"[\w.-]+(/[\w.~-]+)+", re.ASCII)
 # Settings that take one of a few words.
 CHOICES = {"background": ("auto", "dark", "light")}
 # hide has no variable: it names sessions, and which sessions are yours is
-# a thing to write down once, not to export.
+# a thing to write down once, not to export. The same goes for trust.
 VARIABLES = {
     "harnesses": "AGENT_SIDEBAR_HARNESSES",
     "agent": "AGENT_SIDEBAR_AGENT",
@@ -102,6 +108,9 @@ def _check(key: str, value: Any) -> None:
             raise ConfigError(f"{key} must be a list of names")
         if key == "harnesses" and not value:
             raise ConfigError("harnesses must name at least one harness")
+        if key == "trust" and not all(OWNER.fullmatch(item) for item in value):
+            raise ConfigError("trust must be a list of host/owner names, "
+                              "such as github.com/me")
     elif kind is bool:
         if not isinstance(value, bool):
             raise ConfigError(f"{key} must be true or false")

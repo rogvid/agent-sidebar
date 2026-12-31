@@ -105,6 +105,9 @@ readonly config_reader
 # agent-msg, from beside it the same way.
 messenger="$(dirname "$(realpath "$0")")/agent-msg"
 readonly messenger
+# claude-trust-repo, likewise.
+claude_trust="$(dirname "$(realpath "$0")")/claude-trust-repo"
+readonly claude_trust
 
 # One setting, from the variables, the config file and the defaults. Asked
 # only where it is needed: each ask starts Python.
@@ -688,6 +691,28 @@ account_env() {
     fi
 }
 
+# Before COMMAND starts in a worktree of PROJECT: have Claude trust a
+# repository of an owner the trust setting lists, on the account the new
+# session gets: `session_env`'s, or else tmux's own. When that fails Claude asks, so the agent starts anyway.
+trust_project() {
+    local command="$1" project="$2" harness entry
+    local -a login=(-u CLAUDE_CONFIG_DIR)
+    entry="$(tmux show-environment -g CLAUDE_CONFIG_DIR 2>/dev/null || true)"
+    if [[ "${entry}" == CLAUDE_CONFIG_DIR=* ]]; then
+        login=("${entry}")
+    fi
+    read -r harness _ <<<"${command}"
+    if [[ "$(basename "${harness:-none}")" != claude ]]; then
+        return 0
+    fi
+    for entry in "${session_env[@]}"; do
+        if [[ "${entry}" == CLAUDE_CONFIG_DIR=* ]]; then
+            login=("${entry}")
+        fi
+    done
+    env "${login[@]}" "${claude_trust}" "${project}" || true
+}
+
 new_worktree() {
     local pane="$1" branch="$2" harness="${3:-}" account="${4:-}"
     local project path session chosen
@@ -714,6 +739,7 @@ new_worktree() {
         return 0
     fi
     if ! tmux has-session -t "=${session}" 2>/dev/null; then
+        trust_project "${chosen}" "${project}"
         tmux new-session -d -s "${session}" -c "${path}" "${session_env[@]}"
         # Typed into the shell rather than run as the session's command, so
         # the session outlives the agent.
@@ -761,6 +787,7 @@ spawn() {
         echo "agent-sidebar-tmux: session ${session} already exists, started nothing" >&2
         return 1
     fi
+    trust_project "${chosen}" "${project}" >&2
     new="$(tmux new-session -d -P -F '#{pane_id}' -s "${session}" -c "${path}" \
         "${session_env[@]}")"
     if [[ "${chosen}" != "none" ]]; then

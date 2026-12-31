@@ -5,7 +5,7 @@
 # Every setting is optional. For each one the first of these that has it
 # wins: the project's `git config agent-sidebar.harness` / `agent-sidebar.yolo`
 # (agent and yolo, in the sidebar's new-worktree dialog only), the
-# AGENT_SIDEBAR_<NAME> variable (not hide), this file, the default shown.
+# AGENT_SIDEBAR_<NAME> variable (not hide or trust), this file, the default shown.
 #
 # A mistake here (bad TOML, an unknown setting, a wrong type) makes every
 # tool ignore the whole file until it is fixed; the sidebar and the status
@@ -37,3 +37,10 @@
 # background `waiting` is dark orange (colour 94), on a dark one orange
 # (colour 208).
 # background = "auto"
+
+# Whose repositories Claude Code is told to trust, so that an agent started
+# in a new worktree gets to work instead of asking "Trust this repository?".
+# Each entry is host/owner, such as "github.com/me", and is compared with the
+# project's `origin`. Trusted repositories can run commands through their
+# Claude settings: list only owners whose every repository you trust.
+# trust = []

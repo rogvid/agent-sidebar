@@ -80,6 +80,9 @@ cat >"${scratch}/bin/claude" <<'EOF'
 #!/bin/sh
 echo "${CLAUDE_CONFIG_DIR:-default}" >claude-account
 echo "$*" >claude-args
+# What Claude would find about trust as it starts.
+cp "${CLAUDE_CONFIG_DIR:-${HOME}}/.claude.json" claude-state 2>/dev/null
+true
 EOF
 chmod +x "${scratch}/bin/"*
 
@@ -497,6 +500,51 @@ check "spawn takes a project folder instead of a pane" \
 act new-worktree "${agent}" feat/picked claude --account work
 check "new-worktree starts the account picked in the sidebar" \
     equals "on_account ${project}/feat-picked" "${home}/.claude-work"
+
+# Claude asks whether to trust a repository it has not been in, which would
+# stop a worker before its brief: the trust setting answers for your own.
+trusted_at_start() {
+    jq -e --arg repo "$(realpath "${project}")/.bare" \
+        '.projects[$repo].hasTrustDialogAccepted == true' "$1/claude-state" >/dev/null
+}
+untrust() { for f in "${home}" "${home}/.claude-work"; do echo '{}' >"${f}/.claude.json"; done; }
+untrust
+# git-wt fetches origin: keep that off the network.
+git -C "${project}" config core.sshCommand false
+git -C "${project}" remote add origin git@github.com:me/app.git
+act spawn "${agent}" feat/ask claude >/dev/null
+check "spawn starts claude" exists "${project}/feat-ask/claude-state"
+check "and leaves trust to claude's question without a trust setting" \
+    not trusted_at_start "${project}/feat-ask"
+echo 'trust = ["github.com/me"]' >"${home}/.config/agent-sidebar/config.toml"
+act spawn "${agent}" feat/own "claude --permission-mode auto" >/dev/null
+check "spawn starts claude in a trusted owner's project" \
+    exists "${project}/feat-own/claude-state"
+check "with the repository trusted before it starts" trusted_at_start "${project}/feat-own"
+check "and only on its own account" equals \
+    "cat ${home}/.claude-work/.claude.json" '{}'
+act spawn "${agent}" feat/own-work claude --account work >/dev/null
+check "spawn trusts it on the account it starts" \
+    trusted_at_start "${project}/feat-own-work"
+untrust
+# tmux's own environment picks the account when nothing else does.
+t set-environment -g CLAUDE_CONFIG_DIR "${home}/.claude-work"
+act spawn "${agent}" feat/own-global claude >/dev/null
+t set-environment -gu CLAUDE_CONFIG_DIR
+check "spawn trusts it on the account tmux's environment names" \
+    trusted_at_start "${project}/feat-own-global"
+untrust
+act new-worktree "${agent}" feat/own-dialog claude
+check "the sidebar's new worktree is trusted too" \
+    trusted_at_start "${project}/feat-own-dialog"
+untrust
+git -C "${project}" remote set-url origin git@github.com:other/app.git
+act spawn "${agent}" feat/theirs claude >/dev/null
+check "spawn starts claude in someone else's project" \
+    exists "${project}/feat-theirs/claude-state"
+check "without trusting it" not trusted_at_start "${project}/feat-theirs"
+git -C "${project}" remote remove origin
+rm "${home}/.config/agent-sidebar/config.toml" "${home}/.claude.json"
 
 act review "${agent}"
 check "review pastes tuicr's export into the agent" grep -qF 'rename B to b' \

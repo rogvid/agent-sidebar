@@ -1,0 +1,211 @@
+#!/usr/bin/env -S uv run --script
+# vim: set ft=python:
+# -*- mode: python -*-
+# language: python
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Checks for claude-trust-repo: whose repositories it trusts, and that it
+leaves the rest of Claude's state file as it was.
+
+Run: tests/test-claude-trust-repo     (or `mise run test`)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "claude-trust-repo"
+OWNERS = 'trust = ["github.com/me", "git.example.org/group/sub"]\n'
+
+# (origin, whether it is trusted)
+ORIGINS = (
+    ("git@github.com:me/app.git", True),
+    ("https://github.com/me/app.git", True),
+    ("https://github.com/me/app", True),
+    ("https://me@github.com/me/app.git", True),
+    ("ssh://git@github.com:22/me/app.git", True),
+    ("git@GitHub.com:Me/app.git", True),
+    ("git@git.example.org:group/sub/app.git", True),
+    ("git@git.example.org:group/app.git", False),
+    ("git@github.com:other/app.git", False),
+    ("git@github.com:meow/app.git", False),
+    ("git@github.com:other/me/app.git", False),
+    ("https://github.com.evil.org/me/app.git", False),
+    ("https://github.com@evil.org/me/app.git", False),
+    ("https://evil.org/github.com/me/app.git", False),
+    ("https://evil.org\\@github.com/me/app.git", False),
+    ("https://github.com/me/../other/app.git", False),
+    # Neither proves which server answers.
+    ("http://github.com/me/app.git", False),
+    ("git://github.com/me/app.git", False),
+    ("/srv/github.com/me/app.git", False),
+    ("ext::sh -c x github.com:me/app", False),
+    (None, False),
+)
+
+failures = 0
+total = 0
+
+
+def report(name: str, ok: bool, detail: str = "") -> None:
+    global failures, total
+    total += 1
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'}  {name}" + ("" if ok else f"  {detail}"))
+
+
+def main() -> int:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # uv would download a Python under the throwaway HOME below.
+    for name, args in (("UV_CACHE_DIR", ("cache", "dir")),
+                       ("UV_PYTHON_INSTALL_DIR", ("python", "dir"))):
+        env[name] = subprocess.run(["uv", *args], capture_output=True,
+                                   text=True, check=True).stdout.strip()
+    with tempfile.TemporaryDirectory() as scratch:
+        home = Path(scratch).resolve() / "home"
+        config = home / ".config/agent-sidebar/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text(OWNERS)
+        env |= {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                "GIT_CONFIG_NOSYSTEM": "1"}
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        state = home / ".claude.json"
+        project = home / "projects/app"
+        bare = project / ".bare"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True,
+                       env=env)
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", f"--git-dir={bare}", *args], env=env,
+                           check=False, capture_output=True)
+
+        def run(**extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([str(SCRIPT), str(project)], text=True,
+                                  capture_output=True, env=env | extra)
+
+        def trusted(file: Path = state) -> bool:
+            entry = json.loads(file.read_text()).get("projects", {})
+            return entry.get(str(bare), {}).get("hasTrustDialogAccepted") is True
+
+        for url, want in ORIGINS:
+            git("remote", "remove", "origin")
+            if url:
+                git("remote", "add", "origin", url)
+            state.write_text("{}")
+            out = run()
+            report(f"{'trusts' if want else 'leaves'} {url}",
+                   out.returncode == 0 and trusted() is want, repr(out))
+
+        git("remote", "add", "origin", "git@github.com:me/app.git")
+        before = {
+            "numStartups": 3, "name": "Rógvi \U0001f600", "big": 1798627137127,
+            "cost": 0.1234567890123,
+            "projects": {"/other": {"hasTrustDialogAccepted": False},
+                         str(bare): {"hasTrustDialogAccepted": False,
+                                     "allowedTools": ["x"]}},
+        }
+        state.write_text(json.dumps(before))
+        state.chmod(0o600)
+        run()
+        before["projects"][str(bare)]["hasTrustDialogAccepted"] = True
+        report("changes nothing else in the file",
+               json.loads(state.read_text()) == before)
+        report("keeps the file private", state.stat().st_mode & 0o777 == 0o600)
+        stamp = state.stat().st_mtime_ns, state.stat().st_ino
+        run()
+        report("does not write when it is trusted already",
+               (state.stat().st_mtime_ns, state.stat().st_ino) == stamp)
+        report("leaves no lock or temporary file",
+               sorted(p.name for p in home.glob(".claude.json*"))
+               == [".claude.json"])
+
+        account = home / ".claude-work"
+        account.mkdir()
+        (account / ".claude.json").write_text("{}")
+        state.write_text("{}")
+        run(CLAUDE_CONFIG_DIR=str(account))
+        report("trusts on the account CLAUDE_CONFIG_DIR names, only",
+               trusted(account / ".claude.json") and not trusted())
+
+        # Claude holds the lock, and writes before it lets go.
+        lock = Path(f"{state}.lock")
+        lock.mkdir()
+
+        def claude() -> None:
+            time.sleep(1.5)
+            state.write_text('{"written": "meanwhile"}')
+            lock.rmdir()
+
+        writer = threading.Thread(target=claude)
+        writer.start()
+        run()
+        writer.join()
+        report("waits for Claude's lock and keeps what it wrote",
+               trusted() and json.loads(state.read_text())["written"]
+               == "meanwhile")
+
+        state.write_text("{}")
+        lock.mkdir()
+        out = run()
+        report("gives up on a lock that stays, says so, and leaves it",
+               out.returncode == 1 and not trusted() and lock.is_dir()
+               and "Claude will ask" in out.stderr, repr(out))
+        lock.rmdir()
+
+        # Suspended while holding the lock, until Claude took it over.
+        # A state file this large keeps it at work long enough to catch.
+        state.write_text(json.dumps({"fill": ["x" * 50] * 400_000}))
+        proc = subprocess.Popen([str(SCRIPT), str(project)], env=env,
+                                stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        deadline = time.monotonic() + 20
+        while not lock.is_dir() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        os.killpg(proc.pid, signal.SIGSTOP)
+        caught = lock.is_dir()
+        if caught:
+            lock.rename(home / "old-lock")
+            lock.mkdir()
+        state.write_text('{"written": "by Claude"}')
+        os.killpg(proc.pid, signal.SIGCONT)
+        _, err = proc.communicate(timeout=30)
+        report("does not write over Claude after losing the lock",
+               caught and proc.returncode == 1 and "lost the lock" in err
+               and state.read_text() == '{"written": "by Claude"}',
+               f"caught={caught} {err!r}")
+        report("and leaves Claude's lock alone", lock.is_dir())
+        if lock.is_dir():
+            lock.rmdir()
+
+        for name, text in (("broken", "{"), ("odd", '{"projects": []}')):
+            state.write_text(text)
+            out = run()
+            report(f"leaves a {name} state file alone and says so",
+                   out.returncode == 1 and state.read_text() == text
+                   and "Traceback" not in out.stderr, repr(out))
+        state.unlink()
+        out = run()
+        report("does not make a state file for a Claude never run",
+               out.returncode == 1 and not state.exists(), repr(out))
+
+        state.write_text("{}")
+        config.unlink()
+        out = run()
+        report("trusts nothing without a trust setting",
+               out.returncode == 0 and not trusted(), repr(out))
+    print(f"\n{total - failures}/{total} passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
